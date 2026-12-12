@@ -1,5 +1,9 @@
 // POSIX (Linux) side of the platform layer. See platform.h.
 #include "platform.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_system.h>
+#endif
 
 #include <SDL3/SDL_messagebox.h>
 
@@ -133,11 +137,65 @@ void TimerResolution1ms() {}
 unsigned long ThreadId() { return (unsigned long)gettid(); }
 
 // ---- Files and environment.
+#ifdef __ANDROID__
+// The executable sits in the read-only native library folder, so the game's files go to the app's
+// external files folder (Android/data/<package>/files): no permission needed, and adb can reach it.
+std::filesystem::path AndroidFilesDir() {
+    static const std::filesystem::path dir = [] {
+        const char* p = SDL_GetAndroidExternalStoragePath();
+        if (p == nullptr || *p == '\0')
+            p = SDL_GetAndroidInternalStoragePath();
+        if (p == nullptr || *p == '\0')
+            return std::filesystem::current_path();
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        return std::filesystem::path(p);
+    }();
+    return dir;
+}
+#endif
 std::filesystem::path ResourceDir() {
+#ifdef __ANDROID__
+    return AndroidFilesDir();
+#else
     std::error_code ec;
     const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::filesystem::current_path() : exe.parent_path();
+#endif
 }
+#ifdef __ANDROID__
+// The .pak files (our own drawings: HD font, button art) are packed in the APK's assets. SDL reads
+// them from there; the runtime reads them from ResourceDir(), so they are copied over on every start
+// (written under a temporary name first, so a failed copy never leaves a broken pak behind).
+void StageAndroidAssets() {
+    const char* name = "SonicHeroes.pak";
+    SDL_IOStream* in = SDL_IOFromFile(name, "rb");
+    if (in == nullptr)
+        return;  // not packaged: the game runs with the system fonts and the plain button art
+    std::vector<uint8_t> bytes;
+    const Sint64 size = SDL_GetIOSize(in);
+    if (size > 0 && size < (Sint64(64) << 20)) {
+        bytes.resize((size_t)size);
+        if (SDL_ReadIO(in, bytes.data(), bytes.size()) != bytes.size())
+            bytes.clear();
+    }
+    SDL_CloseIO(in);
+    if (bytes.empty())
+        return;
+    const std::filesystem::path dst = ResourceDir() / name;
+    const std::filesystem::path tmp = dst.string() + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr)
+        return;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    std::fclose(f);
+    std::error_code ec;
+    if (ok)
+        std::filesystem::rename(tmp, dst, ec);
+    else
+        std::filesystem::remove(tmp, ec);
+}
+#endif
 // Started by RecompLauncher: RECOMPLAUNCHER set, or a launcher install (see LauncherGameDir).
 bool FromRecompLauncher() {
     const char* v = std::getenv("RECOMPLAUNCHER");
@@ -188,6 +246,9 @@ std::filesystem::path ExeDir() {
     return ResourceDir();
 }
 std::filesystem::path UserDataDir() {
+#ifdef __ANDROID__
+    return AndroidFilesDir() / "cache";  // HOME is not set on Android
+#endif
     if (auto d = LauncherGameDir(); !d.empty())
         return d / "cache" / "shaders";  // custom_assets' CacheDir is cache/generated beside it
     // Same place SDL_GetPrefPath(nullptr, "Sonic Heroes") uses (aurora's caches).

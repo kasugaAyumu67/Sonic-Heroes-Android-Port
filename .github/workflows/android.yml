@@ -1,0 +1,87 @@
+name: Android (arm64)
+
+# Builds an arm64 debug APK from the user's own disc.
+# Required secret: GAME_DISC_URL = a direct download URL of the user's Sonic Heroes
+# G9SE8P disc image (ISO / RVZ / etc.). Nothing from the disc is ever committed or printed.
+# The resulting APK contains code derived from the game: keep artifacts private.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GAME_DISC_URL: ${{ secrets.GAME_DISC_URL }}
+      SH_BUILD_DIR: ${{ github.workspace }}/host-build
+    steps:
+      - name: Check secret
+        run: |
+          if [ -z "$GAME_DISC_URL" ]; then
+            echo "::error::Missing secret GAME_DISC_URL"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Fetch SDL3 (used by the platform layer)
+        run: git clone --depth 1 --branch release-3.4.4 https://github.com/libsdl-org/SDL lib/SDL
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev libudev-dev \
+            libdrm-dev libgbm-dev libgl-dev libdbus-1-dev zstd
+
+      - name: Download disc (from secret URL)
+        run: |
+          EXT=$(basename "${GAME_DISC_URL%%\?*}" | grep -oE '\.[A-Za-z0-9]+$' || echo .rvz)
+          curl -fL --retry 3 --no-progress-meter -o "disc${EXT}" "$GAME_DISC_URL"
+          echo "DISC_FILE=disc${EXT}" >> "$GITHUB_ENV"
+
+      - name: Build host tools (shexport, heroesrecomp)
+        run: |
+          cmake -S . -B "$SH_BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build "$SH_BUILD_DIR" -j 4 --target shexport heroesrecomp
+
+      - name: Export disc and recompile main.dol to C++
+        run: |
+          "$SH_BUILD_DIR/main/bin/shexport" "$DISC_FILE" game
+          "$SH_BUILD_DIR/main/bin/heroesrecomp" game/sys/main.dol config/G9SE8P.map ppc config/recomp.ini
+          rm -f "$DISC_FILE"   # don't keep the disc on the runner longer than needed
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+      - run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
+
+      - name: Copy SDL3 Java glue into the Android project
+        run: |
+          mkdir -p android/app/src/main/java
+          cp -r lib/SDL/android-project/app/src/main/java/. android/app/src/main/java/
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug -PshPpcDir="${{ github.workspace }}/ppc" --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SonicHeroes-arm64-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 7

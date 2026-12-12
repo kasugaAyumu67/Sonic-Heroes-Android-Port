@@ -51,8 +51,8 @@ jobs:
 
       - name: Export disc and recompile main.dol to C++
         run: |
-          "$SH_BUILD_DIR/main/bin/shexport" "$DISC_FILE" game
-          "$SH_BUILD_DIR/main/bin/heroesrecomp" game/sys/main.dol config/G9SE8P.map ppc config/recomp.ini
+          "$SH_BUILD_DIR/bin/shexport" "$DISC_FILE" game
+          "$SH_BUILD_DIR/bin/heroesrecomp" game/sys/main.dol config/G9SE8P.map ppc config/recomp.ini
           rm -f "$DISC_FILE"   # don't keep the disc on the runner longer than needed
 
       - name: Set up Java
@@ -71,6 +71,11 @@ jobs:
         run: |
           mkdir -p android/app/src/main/java
           cp -r lib/SDL/android-project/app/src/main/java/. android/app/src/main/java/
+
+      - name: Pack the HD font and button art (SonicHeroes.pak, our own drawings) into the APK
+        run: |
+          mkdir -p android/app/src/main/assets
+          python3 tools/make_pak.py android/app/src/main/assets/SonicHeroes.pak assets/pak
 
       - uses: gradle/actions/setup-gradle@v4
         with:

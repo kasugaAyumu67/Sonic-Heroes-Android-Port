@@ -4,6 +4,7 @@
 // game/ (next to the executable), the way the console's IPL and apploader would.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <array>
 #include <unordered_map>
 #include <chrono>
@@ -19,6 +20,9 @@ extern "C" {
 }
 
 #include "platform.h"
+#ifdef __ANDROID__
+#include "disc_export.hpp"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -29,7 +33,9 @@ extern "C" {
 #else
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
+#if !defined(__ANDROID__)
 #include <execinfo.h>
+#endif
 #include <signal.h>
 #include <strings.h>
 #include <unistd.h>
@@ -165,7 +171,9 @@ bool ResolveGuest(void*, u32 address, u32 size, DolGuestAddressSpace space, DolG
 }
 
 // Call stack of the current thread into the log (abort / terminate: no exception record).
-#ifndef _WIN32
+#if defined(__ANDROID__)
+void LogStack() {}  // bionic's backtrace() needs API 33; the minimum here is 29
+#elif !defined(_WIN32)
 void LogStack() {
     void* frames[48];
     const int n = backtrace(frames, 48);
@@ -752,8 +760,60 @@ static int RunPrecompile() {
     return 0;
 }
 
+#ifdef __ANDROID__
+// Android has no installer window. The player copies the disc image (ISO, RVZ, WIA, CISO, GCZ, WBFS)
+// into the app's files folder; it is exported to game/ on the first launch and later launches skip this.
+void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::path& game) {
+    static const char* const kExts[] = {".iso", ".rvz", ".wia", ".ciso", ".gcz", ".gcm", ".wbfs"};
+    std::error_code ec;
+    std::filesystem::path image;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec))
+            continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        for (const char* e : kExts)
+            if (image.empty() && ext == e)
+                image = entry.path();
+    }
+    if (image.empty())
+        Fatal("Sonic Heroes disc image not found. Copy your G9SE8P disc image (ISO, RVZ, WIA, CISO or GCZ) to:\n%s\n"
+              "and start the game again.",
+              dir.string().c_str());
+    std::string error;
+    ::heroes::DiscInfo info;
+    if (!::heroes::ReadDiscInfo(image, &info, &error))
+        Fatal("Can't read %s: %s", image.string().c_str(), error.c_str());
+    if (info.game_id != "G9SE8P")
+        Fatal("%s is %s, not Sonic Heroes NTSC-U (G9SE8P).", image.string().c_str(), info.game_id.c_str());
+    Log("disc: %s (%s), exporting to %s", image.string().c_str(), info.game_id.c_str(), game.string().c_str());
+    std::filesystem::path staging = game;
+    staging += ".partial";
+    std::filesystem::remove_all(staging, ec);
+    const bool ok = ::heroes::ExportDisc(
+        image, staging, "G9SE8P",
+        [](uint32_t done, uint32_t total, const std::string& path) {
+            if (done % 100 == 0 || done == total)
+                Log("export %u/%u %s", done, total, path.c_str());
+            return true;
+        },
+        &error);
+    if (!ok) {
+        std::filesystem::remove_all(staging, ec);
+        Fatal("Export failed: %s", error.c_str());
+    }
+    std::filesystem::remove_all(game, ec);
+    std::filesystem::rename(staging, game, ec);
+    if (ec)
+        Fatal("Can't install the export in %s: %s", game.string().c_str(), ec.message().c_str());
+}
+#endif
+
 static int RunGameImpl() {
     const auto exe_dir = ExeDir();
+#ifdef __ANDROID__
+    plat::StageAndroidAssets();
+#endif
     const std::vector<std::string>& args = plat::Args();
     if (std::find(args.begin() + (args.empty() ? 0 : 1), args.end(), "--precompile") != args.end()) {
         g_log = plat::Fopen(exe_dir / "precompile.log", "w");
@@ -789,6 +849,12 @@ static int RunGameImpl() {
             game = plat::PathFromUtf8(a);
     }
     SettingsLoad(exe_dir / "SonicHeroes.ini");
+#ifdef __ANDROID__
+    if (!std::filesystem::exists(game / "sys" / "main.dol"))
+        AndroidImportDisc(exe_dir, game);  // exits with a message when there is no usable disc
+    (void)show_launcher;
+    (void)disc;
+#else
     if (UpdateCheck(exe_dir))  // updating: this process closes, the update starts the new one
         return 0;
     if (show_launcher || !std::filesystem::exists(game / "sys" / "main.dol")) {
@@ -796,6 +862,7 @@ static int RunGameImpl() {
             !std::filesystem::exists(game / "sys" / "main.dol"))
             return 0;
     }
+#endif
 
     std::vector<uint8_t> dol;
     if (!ReadFileBytes(game / "sys" / "main.dol", &dol))

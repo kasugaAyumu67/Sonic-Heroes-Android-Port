@@ -33,8 +33,11 @@ else()
     else()
         set(SH_LINE_INFO -g1)
     endif()
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>
-                        "$<$<COMPILE_LANGUAGE:C,CXX>:${SH_LINE_INFO}>")
+    if(NOT ANDROID)
+        # x86 only: arm64 Android clang rejects -mavx2 / -mfma (abseil fails to build).
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>)
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${SH_LINE_INFO}>")
 endif()
 if(ANDROID)
     # SDLActivity loads libSDL3.so by name (getLibraries): the vendored SDL3 must be shared, so it is packaged.

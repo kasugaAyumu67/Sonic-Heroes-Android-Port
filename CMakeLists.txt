@@ -64,16 +64,19 @@ add_library(sh_disc STATIC common/disc_export.cpp)
 target_include_directories(sh_disc PUBLIC common)
 target_link_libraries(sh_disc PUBLIC aurora::dvd)
 
-add_executable(shexport tools/shexport.cpp)
-target_link_libraries(shexport PRIVATE sh_disc)
+# Host tools (run on the build machine, never on the phone): skipped in the Android build.
+if(NOT ANDROID)
+    add_executable(shexport tools/shexport.cpp)
+    target_link_libraries(shexport PRIVATE sh_disc)
 
-# ---- HeroesRecomp: static recompiler, Gekko PowerPC -> C++ ----
-add_executable(heroesrecomp
-    recomp/main.cpp
-    recomp/dol.cpp
-    recomp/analysis.cpp
-    recomp/emitter.cpp)
-target_include_directories(heroesrecomp PRIVATE recomp runtime/include)
+    # ---- HeroesRecomp: static recompiler, Gekko PowerPC -> C++ ----
+    add_executable(heroesrecomp
+        recomp/main.cpp
+        recomp/dol.cpp
+        recomp/analysis.cpp
+        recomp/emitter.cpp)
+    target_include_directories(heroesrecomp PRIVATE recomp runtime/include)
+endif()
 
 # ---- The game ----
 if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h")

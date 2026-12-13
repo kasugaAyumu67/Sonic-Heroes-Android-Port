@@ -42,6 +42,8 @@ endif()
 if(ANDROID)
     # SDLActivity loads libSDL3.so by name (getLibraries): the vendored SDL3 must be shared, so it is packaged.
     set(AURORA_SDL3_LINKAGE shared CACHE STRING "" FORCE)
+    # No zstd for arm64 Android here: the shader cache is stored uncompressed.
+    set(AURORA_CACHE_USE_ZSTD OFF CACHE BOOL "" FORCE)
 endif()
 add_subdirectory(lib/GXRuntime EXCLUDE_FROM_ALL)
 

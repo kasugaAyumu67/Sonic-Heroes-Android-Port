@@ -64,6 +64,10 @@ std::filesystem::path PathFromUtf8(const std::string& s);
 std::filesystem::path FstName(const std::string& shift_jis);  // disc (Shift-JIS) name -> file name
 const std::vector<std::string>& Args();  // command line, UTF-8, argv[0] included
 void SetArgs(int argc, char** argv);      // POSIX: from main()
+#ifdef __ANDROID__
+// Android: copies SonicHeroes.pak from the APK's assets into ResourceDir() (SDL reads the assets).
+void StageAndroidAssets();
+#endif
 
 // Errors.
 void ErrorBox(const char* title, const char* message);

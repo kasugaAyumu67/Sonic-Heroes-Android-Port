@@ -98,11 +98,6 @@ __attribute__((constructor)) void StartAndroidStdioLog() {
         sigaction(sig, &sa, nullptr);
     LogRaw("android-stdio log started\n");
 }
-
-void AndroidTrace(const char* msg) {
-    LogRaw(msg);
-    LogRaw("\n");
-}
 }  // namespace
 #endif
 
@@ -324,6 +319,11 @@ std::filesystem::path ResourceDir() {
 #endif
 }
 #ifdef __ANDROID__
+void AndroidTrace(const char* msg) {
+    LogRaw(msg);
+    LogRaw("\n");
+}
+
 // The .pak files (our own drawings: HD font, button art) are packed in the APK's assets. SDL reads
 // them from there; the runtime reads them from ResourceDir(), so they are copied over on every start
 // (written under a temporary name first, so a failed copy never leaves a broken pak behind).

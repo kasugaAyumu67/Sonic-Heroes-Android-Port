@@ -24,6 +24,7 @@
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <signal.h>
 // Android only: everything the process prints goes to files/android-stdio.log in the app's data folder
 // (readable from a file manager / adb pull, no logcat needed), and fatal signals are written there with the
@@ -81,6 +82,9 @@ void OnFatalSignal(int sig, siginfo_t* info, void* uctx) {
 }
 
 __attribute__((constructor)) void StartAndroidStdioLog() {
+    // Android creates the app's external folder lazily, so it may not exist yet on a first launch.
+    mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes", 0775);
+    mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes/files", 0775);
     g_stdioLogFd = open(kAndroidStdioLog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (g_stdioLogFd < 0)
         return;  // folder missing or no access: the game still runs, without this file

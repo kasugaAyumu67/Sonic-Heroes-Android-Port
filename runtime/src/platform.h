@@ -67,6 +67,8 @@ void SetArgs(int argc, char** argv);      // POSIX: from main()
 #ifdef __ANDROID__
 // Android: copies SonicHeroes.pak from the APK's assets into ResourceDir() (SDL reads the assets).
 void StageAndroidAssets();
+// Writes one line straight to android-stdio.log (startup progress markers).
+void AndroidTrace(const char* msg);
 #endif
 
 // Errors.

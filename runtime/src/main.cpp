@@ -584,6 +584,11 @@ void Fatal(const char* fmt, ...) {
 using namespace sh;
 
 static int RunGame();
+#ifdef __ANDROID__
+#define ANDROID_TRACE(m) ::sh::plat::AndroidTrace(m)
+#else
+#define ANDROID_TRACE(m) ((void)0)
+#endif
 
 // Aurora's static main library expects this symbol; the Windows entry point below is used.
 static int RunGameImpl();
@@ -591,6 +596,7 @@ static std::filesystem::path g_start_dir;  // working folder at launch (relative
 extern "C" void (*gx_aurora_log_sink)(const char* line);  // aurora_backend.cpp
 
 static int RunGame() {
+    ANDROID_TRACE("run: RunGame");
     {
         std::error_code ec;
         g_start_dir = std::filesystem::current_path(ec);
@@ -610,6 +616,9 @@ static int RunGame() {
 }
 
 extern "C" int aurora_main(int argc, char** argv) {
+#ifdef __ANDROID__
+    ::sh::plat::AndroidTrace("aurora_main entered");
+#endif
     plat::SetArgs(argc, argv);
     return RunGame();
 }
@@ -810,9 +819,11 @@ void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::
 #endif
 
 static int RunGameImpl() {
+    ANDROID_TRACE("run: RunGameImpl");
     const auto exe_dir = ExeDir();
 #ifdef __ANDROID__
     plat::StageAndroidAssets();
+    ANDROID_TRACE("run: assets done");
 #endif
     const std::vector<std::string>& args = plat::Args();
     if (std::find(args.begin() + (args.empty() ? 0 : 1), args.end(), "--precompile") != args.end()) {
@@ -848,10 +859,13 @@ static int RunGameImpl() {
         } else
             game = plat::PathFromUtf8(a);
     }
+    ANDROID_TRACE("run: settings");
     SettingsLoad(exe_dir / "SonicHeroes.ini");
+    ANDROID_TRACE("run: settings loaded");
 #ifdef __ANDROID__
     if (!std::filesystem::exists(game / "sys" / "main.dol"))
-        AndroidImportDisc(exe_dir, game);  // exits with a message when there is no usable disc
+        AndroidImportDisc(exe_dir, game);
+    ANDROID_TRACE("run: disc ready");  // exits with a message when there is no usable disc
     (void)show_launcher;
     (void)disc;
 #else
@@ -870,8 +884,10 @@ static int RunGameImpl() {
     if (dol.size() != PPC_CONFIG_DOL_SIZE || Fnv1a(dol) != PPC_CONFIG_DOL_HASH)
         Fatal("game/sys/main.dol doesn't match the executable this build was recompiled from.");
 
+    ANDROID_TRACE("run: dol ok");
     if (!MemoryInit())
         Fatal("Can't reserve guest memory");
+    ANDROID_TRACE("run: memory ok");
     MachineInit();
     FuncTableInit();
     CoopInit();
@@ -884,6 +900,7 @@ static int RunGameImpl() {
         Fatal("game/sys is incomplete");
     if (!DvdInit(game))
         Fatal("Can't map the disc file system");
+    ANDROID_TRACE("run: dvd ok");
 
     // clear_cache_on_exit (ini): the shader / pipeline caches in %APPDATA%\Sonic Heroes are deleted
     // when the game closes, and at start too (in case it was killed), so every run is a first run.

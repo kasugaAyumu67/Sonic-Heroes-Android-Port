@@ -98,6 +98,11 @@ __attribute__((constructor)) void StartAndroidStdioLog() {
         sigaction(sig, &sa, nullptr);
     LogRaw("android-stdio log started\n");
 }
+
+void AndroidTrace(const char* msg) {
+    LogRaw(msg);
+    LogRaw("\n");
+}
 }  // namespace
 #endif
 
@@ -324,7 +329,9 @@ std::filesystem::path ResourceDir() {
 // (written under a temporary name first, so a failed copy never leaves a broken pak behind).
 void StageAndroidAssets() {
     const char* name = "SonicHeroes.pak";
+    AndroidTrace("stage: opening pak");
     SDL_IOStream* in = SDL_IOFromFile(name, "rb");
+    AndroidTrace(in ? "stage: pak opened" : "stage: no pak in assets");
     if (in == nullptr)
         return;  // not packaged: the game runs with the system fonts and the plain button art
     std::vector<uint8_t> bytes;

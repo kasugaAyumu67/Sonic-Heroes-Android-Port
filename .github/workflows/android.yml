@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang ninja-build pkg-config \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxtst-dev libxss-dev \
             libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev libudev-dev \
             libdrm-dev libgbm-dev libgl-dev libdbus-1-dev zstd
 

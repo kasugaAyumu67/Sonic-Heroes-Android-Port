@@ -21,6 +21,82 @@
 #include <mutex>
 #include <thread>
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+// Android only: everything the process prints goes to files/android-stdio.log in the app's data folder
+// (readable from a file manager / adb pull, no logcat needed), and fatal signals are written there with the
+// faulting address and program counter. Runs when libmain.so loads, so it covers crashes before SDL starts;
+// the path is fixed (not from SDL) because SDL's JNI helpers are not ready that early.
+namespace {
+constexpr char kAndroidStdioLog[] =
+    "/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes/files/android-stdio.log";
+int g_stdioLogFd = -1;
+
+void LogRaw(const char* s) {
+    if (g_stdioLogFd >= 0)
+        (void)!write(g_stdioLogFd, s, strlen(s));
+}
+
+void LogHex(uintptr_t v) {
+    char buf[24];
+    int n = 0;
+    do {
+        buf[n++] = "0123456789abcdef"[v & 15];
+        v >>= 4;
+    } while (v != 0);
+    char out[32];
+    int k = 0;
+    out[k++] = '0';
+    out[k++] = 'x';
+    while (n > 0)
+        out[k++] = buf[--n];
+    out[k] = '\0';
+    LogRaw(out);
+}
+
+void OnFatalSignal(int sig, siginfo_t* info, void* uctx) {
+    LogRaw("\n*** fatal signal ");
+    LogHex((uintptr_t)sig);
+    LogRaw(" at address ");
+    LogHex((uintptr_t)(info ? info->si_addr : nullptr));
+#if defined(__aarch64__)
+    if (uctx) {
+        const auto* uc = static_cast<const ucontext_t*>(uctx);
+        LogRaw(" pc ");
+        LogHex((uintptr_t)uc->uc_mcontext.pc);
+        LogRaw(" lr ");
+        LogHex((uintptr_t)uc->uc_mcontext.regs[30]);
+        Dl_info di{};
+        if (dladdr((const void*)uc->uc_mcontext.pc, &di) && di.dli_sname) {
+            LogRaw(" in ");
+            LogRaw(di.dli_sname);
+        }
+    }
+#endif
+    LogRaw("\n");
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+__attribute__((constructor)) void StartAndroidStdioLog() {
+    g_stdioLogFd = open(kAndroidStdioLog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (g_stdioLogFd < 0)
+        return;  // folder missing or no access: the game still runs, without this file
+    dup2(g_stdioLogFd, STDOUT_FILENO);
+    dup2(g_stdioLogFd, STDERR_FILENO);
+    struct sigaction sa {};
+    sa.sa_sigaction = OnFatalSignal;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+        sigaction(sig, &sa, nullptr);
+    LogRaw("android-stdio log started\n");
+}
+}  // namespace
+#endif
+
 namespace sh::plat {
 
 void* Reserve(size_t size) {

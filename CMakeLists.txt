@@ -45,6 +45,18 @@ if(ANDROID)
     # No zstd for arm64 Android here: the shader cache is stored uncompressed.
     set(AURORA_CACHE_USE_ZSTD OFF CACHE BOOL "" FORCE)
 endif()
+if(ANDROID)
+    # The runtime reads .pak files with zstd (pak.cpp): build zstd from source for Android.
+    include(FetchContent)
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(zstd
+        URL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
+        SOURCE_SUBDIR build/cmake)
+    FetchContent_MakeAvailable(zstd)
+endif()
 add_subdirectory(lib/GXRuntime EXCLUDE_FROM_ALL)
 
 # ---- Disc export (user's own disc image -> game/) ----
@@ -114,6 +126,12 @@ if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h" AND EXISTS "${CMAKE_CURREN
              runtime/src/update_window_posix.cpp runtime/src/ui_posix.cpp)
         find_package(Threads REQUIRED)
     endif()
+    # Android builds zstd from source (see above); desktop uses the system package.
+    if(ANDROID)
+        set(SH_ZSTD_TARGET libzstd_static)
+    else()
+        set(SH_ZSTD_TARGET zstd::libzstd)
+    endif()
     function(sh_game_exe name)
         if(WIN32)
             add_executable(${name} WIN32 ${SH_RUNTIME_SOURCES} ${ARGN})
@@ -126,7 +144,7 @@ if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h" AND EXISTS "${CMAKE_CURREN
         target_include_directories(${name} PRIVATE runtime/include runtime/src)
         # Release version (updater.cpp compares it with the latest GitHub release): bump per release.
         target_compile_definitions(${name} PRIVATE SH_VERSION="0.9.5")
-        target_link_libraries(${name} PRIVATE sh_ppc sh_disc GXRuntime::runtime GXRuntime::aurora zstd::libzstd)
+        target_link_libraries(${name} PRIVATE sh_ppc sh_disc GXRuntime::runtime GXRuntime::aurora ${SH_ZSTD_TARGET})
         if(WIN32)
             target_link_libraries(${name} PRIVATE winmm comctl32 comdlg32 gdiplus bcrypt dwmapi dbghelp shell32)
         elseif(ANDROID)

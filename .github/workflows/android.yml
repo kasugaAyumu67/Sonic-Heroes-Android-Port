@@ -77,6 +77,9 @@ jobs:
         run: |
           mkdir -p android/app/src/main/java
           cp -r lib/SDL/android-project/app/src/main/java/. android/app/src/main/java/
+          # SDL3 is linked into libmain.so (static): drop "SDL3" from SDLActivity.getLibraries().
+          sed -i '/protected String\[\] getLibraries/,/^    }/ s/"SDL3",//' android/app/src/main/java/org/libsdl/app/SDLActivity.java
+          grep -n "SDL3\"," android/app/src/main/java/org/libsdl/app/SDLActivity.java || echo "SDL3 removed from getLibraries"
           # SDL's own Gradle wrapper jar fails setup-gradle's wrapper validation; the APK is built with our android/ project.
           rm -rf lib/SDL/android-project/gradle lib/SDL/android-project/gradlew lib/SDL/android-project/gradlew.bat
 

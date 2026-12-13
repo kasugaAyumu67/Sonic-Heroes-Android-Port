@@ -29,23 +29,83 @@ void* Reserve(size_t size) {
 }
 bool Commit(void* p, size_t size) { return mprotect(p, size, PROT_READ | PROT_WRITE) == 0; }
 
-// ---- Fibers: ucontext on an mmap'd stack with a guard page below it.
+// ---- Fibers. Android/arm64: a small assembly switch, because bionic at minSdk 29 has no
+// getcontext/makecontext/swapcontext for arm64. Elsewhere: ucontext on an mmap'd stack with a guard page.
+// All fibers run on the same OS thread; only the stack pointer and callee-saved registers change.
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define SH_FIBER_ASM 1
+__asm__(
+    ".text\n"
+    ".global sh_fiber_switch\n"
+    ".type sh_fiber_switch,%function\n"
+    "sh_fiber_switch:\n"  // x0 = void** save_sp, x1 = void* load_sp
+    "  sub sp, sp, #176\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp x29, x30, [sp, #80]\n"
+    "  stp d8, d9, [sp, #96]\n"
+    "  stp d10, d11, [sp, #112]\n"
+    "  stp d12, d13, [sp, #128]\n"
+    "  stp d14, d15, [sp, #144]\n"
+    "  mov x2, sp\n"
+    "  str x2, [x0]\n"
+    "  mov sp, x1\n"
+    "  ldp x19, x20, [sp, #0]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #48]\n"
+    "  ldp x27, x28, [sp, #64]\n"
+    "  ldp x29, x30, [sp, #80]\n"
+    "  ldp d8, d9, [sp, #96]\n"
+    "  ldp d10, d11, [sp, #112]\n"
+    "  ldp d12, d13, [sp, #128]\n"
+    "  ldp d14, d15, [sp, #144]\n"
+    "  add sp, sp, #176\n"
+    "  ret\n"
+    ".global sh_fiber_boot\n"
+    ".type sh_fiber_boot,%function\n"
+    "sh_fiber_boot:\n"  // first switch lands here: x19 = Fiber*, x20 = entry C function
+    "  mov x0, x19\n"
+    "  blr x20\n"
+    "  brk #0\n");
+extern "C" void sh_fiber_switch(void** save_sp, void* load_sp);
+extern "C" void sh_fiber_boot();
+#else
+#define SH_FIBER_ASM 0
+#endif
+
 namespace {
+constexpr size_t kGuard = 64 * 1024;
+
 struct Fiber {
+#if SH_FIBER_ASM
+    void* sp = nullptr;
+#else
     ucontext_t ctx{};
+#endif
     void* stack = nullptr;
     size_t stack_size = 0;
     void (*entry)(void*) = nullptr;
     void* param = nullptr;
 };
 thread_local Fiber* t_current = nullptr;
-constexpr size_t kGuard = 64 * 1024;
 
+#if SH_FIBER_ASM
+void FiberEntryC(void* p) {
+    Fiber* f = static_cast<Fiber*>(p);
+    f->entry(f->param);
+    std::abort();  // fiber entries never return
+}
+#else
 void FiberTrampoline(unsigned lo, unsigned hi) {
     Fiber* f = reinterpret_cast<Fiber*>((uintptr_t)hi << 32 | lo);
     f->entry(f->param);
     std::abort();  // fiber entries never return
 }
+#endif
 }  // namespace
 
 void* FiberFromThread() {
@@ -66,6 +126,16 @@ void* FiberCreate(size_t stack_size, void (*entry)(void*), void* param) {
     mprotect(f->stack, kGuard, PROT_NONE);
     f->entry = entry;
     f->param = param;
+#if SH_FIBER_ASM
+    // The first switch "returns" into sh_fiber_boot: x19 = fiber, x20 = FiberEntryC, x30 = sh_fiber_boot.
+    const uintptr_t top = (reinterpret_cast<uintptr_t>(f->stack) + f->stack_size) & ~uintptr_t(15);
+    auto* frame = reinterpret_cast<uintptr_t*>(top - 176);
+    memset(frame, 0, 176);
+    frame[0] = reinterpret_cast<uintptr_t>(f);                   // x19 (offset 0)
+    frame[1] = reinterpret_cast<uintptr_t>(&FiberEntryC);        // x20 (offset 8)
+    frame[11] = reinterpret_cast<uintptr_t>(&sh_fiber_boot);     // x30 (offset 88)
+    f->sp = frame;
+#else
     getcontext(&f->ctx);
     f->ctx.uc_stack.ss_sp = static_cast<char*>(f->stack) + kGuard;
     f->ctx.uc_stack.ss_size = stack_size;
@@ -73,6 +143,7 @@ void* FiberCreate(size_t stack_size, void (*entry)(void*), void* param) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(f);
     makecontext(&f->ctx, reinterpret_cast<void (*)()>(FiberTrampoline), 2, (unsigned)(v & 0xFFFFFFFFu),
                 (unsigned)(v >> 32));
+#endif
     return f;
 }
 
@@ -80,7 +151,11 @@ void FiberSwitch(void* fiber) {
     Fiber* from = t_current;
     Fiber* to = static_cast<Fiber*>(fiber);
     t_current = to;
+#if SH_FIBER_ASM
+    sh_fiber_switch(&from->sp, to->sp);
+#else
     swapcontext(&from->ctx, &to->ctx);
+#endif
 }
 
 void FiberDelete(void* fiber) {

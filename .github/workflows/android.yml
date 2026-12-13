@@ -65,11 +65,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and NDK
-        uses: android-actions/setup-android@v3
-      - run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
+      - name: Install Android SDK packages (platform, build-tools, NDK, CMake)
+        run: |
+          # The runner already ships the Android SDK in $ANDROID_HOME; setup-android@v3 failed
+          # on its own license check, so the licenses are accepted here instead.
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
 
       - name: Copy SDL3 Java glue into the Android project
         run: |

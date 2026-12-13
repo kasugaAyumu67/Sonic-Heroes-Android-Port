@@ -623,6 +623,14 @@ extern "C" int aurora_main(int argc, char** argv) {
     return RunGame();
 }
 
+#ifdef __ANDROID__
+// SDLActivity looks up SDL_main in libmain.so. Aurora's lib/main.cpp would define it, but nothing
+// references that object, so the linker drops it; define it here, exported, instead.
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
+    return aurora_main(argc, argv);
+}
+#endif
+
 // clear_cache_on_exit: the caches are still open while the game exits, so a hidden helper deletes
 // them a moment after this process is gone.
 void sh::ClearCachesOnExit() {

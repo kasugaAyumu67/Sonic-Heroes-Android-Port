@@ -89,6 +89,9 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Add Rust target for nod (built from source for Android)
+        run: rustup target add aarch64-linux-android
+
       - name: Build APK
         working-directory: android
         run: gradle assembleDebug -PshPpcDir="${{ github.workspace }}/ppc" --no-daemon

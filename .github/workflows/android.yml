@@ -77,6 +77,8 @@ jobs:
         run: |
           mkdir -p android/app/src/main/java
           cp -r lib/SDL/android-project/app/src/main/java/. android/app/src/main/java/
+          # SDL's own Gradle wrapper jar fails setup-gradle's wrapper validation; the APK is built with our android/ project.
+          rm -rf lib/SDL/android-project/gradle lib/SDL/android-project/gradlew lib/SDL/android-project/gradlew.bat
 
       - name: Pack the HD font and button art (SonicHeroes.pak, our own drawings) into the APK
         run: |

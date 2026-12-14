@@ -82,6 +82,10 @@ void OnFatalSignal(int sig, siginfo_t* info, void* uctx) {
 }
 
 __attribute__((constructor)) void StartAndroidStdioLog() {
+    // Bionic's libc++ throws "locale not supported" for locales it doesn't have (for example the device's
+    // es-US). The game runs in the C locale everywhere else, so pin it before any code runs.
+    setenv("LC_ALL", "C", 1);
+    setenv("LANG", "C", 1);
     // Android creates the app's external folder lazily, so it may not exist yet on a first launch.
     mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes", 0775);
     mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes/files", 0775);

@@ -19,6 +19,7 @@
 #include <cwctype>
 
 #include "platform.h"
+#include "disc_export.hpp"
 
 namespace sh {
 namespace {
@@ -38,7 +39,7 @@ struct OpenFile {
 std::list<OpenFile> g_open;  // LRU of open handles
 
 // FST names are Shift-JIS; the exporter wrote them as Unicode file names.
-std::filesystem::path FstName(const std::string& name) { return plat::FstName(name); }
+std::filesystem::path FstName(const std::string& name) { return std::filesystem::path(heroes::DiscFileName(name)); }
 
 uint32_t Be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 

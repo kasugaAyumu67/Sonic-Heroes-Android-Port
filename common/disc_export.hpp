@@ -11,6 +11,11 @@
 
 namespace heroes {
 
+// File name of a disc entry on disk. The disc stores names in Shift-JIS; ASCII names are kept as they
+// are and every other byte (and '%') is written as %XX. The exporter and the runtime both use this, so
+// they always agree on the file names (a name converted differently on each side was not found).
+std::string DiscFileName(const std::string& raw_name);
+
 struct DiscInfo {
     std::string game_id;     // e.g. "G9SE8P"
     std::string title;

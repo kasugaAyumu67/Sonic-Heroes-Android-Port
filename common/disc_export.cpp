@@ -10,6 +10,24 @@
 namespace fs = std::filesystem;
 
 namespace heroes {
+
+std::string DiscFileName(const std::string& raw_name) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(raw_name.size());
+    for (unsigned char c : raw_name) {
+        const bool plain = c < 0x80 && c != '%' && c != '/' && c != '\\' && c != 0;
+        if (plain) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 15]);
+        }
+    }
+    return out;
+}
+
 namespace {
 
 struct NodDeleter {
@@ -109,7 +127,7 @@ uint32_t ExportCallback(uint32_t index, NodNodeKind kind, const char* name, uint
         return 1;
     }
     const fs::path parent = walk->dirs.empty() ? walk->files_root : walk->dirs.back().first;
-    const fs::path path = parent / Utf8Path(name);
+    const fs::path path = parent / Utf8Path(DiscFileName(name).c_str());
     if (kind == NOD_NODE_KIND_DIRECTORY) {
         std::error_code ec;
         fs::create_directories(path, ec);

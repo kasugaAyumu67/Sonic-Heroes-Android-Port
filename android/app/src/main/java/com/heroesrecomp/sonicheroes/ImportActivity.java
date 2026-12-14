@@ -47,6 +47,7 @@ public class ImportActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setGameLanguage();
         File dir = filesDir();
         if (new File(dir, "game/sys/main.dol").exists()) {
             startGame();
@@ -55,6 +56,17 @@ public class ImportActivity extends Activity {
         buildUi();
         if (hasDiscImage(dir))
             startExport(dir);
+    }
+
+    // The game picks its language (and so its font and event files) from LANG, the same way the desktop
+    // build reads the system language. Pass the phone's language to the native side before it starts.
+    private void setGameLanguage() {
+        try {
+            Locale loc = Locale.getDefault();
+            String country = loc.getCountry().isEmpty() ? "" : "_" + loc.getCountry();
+            android.system.Os.setenv("LANG", loc.getLanguage() + country + ".UTF-8", true);
+        } catch (Exception ignored) {
+        }
     }
 
     private File filesDir() {

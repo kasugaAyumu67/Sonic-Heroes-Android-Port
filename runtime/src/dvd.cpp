@@ -306,6 +306,22 @@ bool DvdInit(const std::filesystem::path& game_dir) {
             g_files.push_back({Be32(e + 4), Be32(e + 8),
                                i < g_override.size() && !g_override[i].empty() ? g_override[i] : path});
     }
+    // Every file the FST names must be on disk. A copy that lost files used to fail later, as a disc
+    // read that never completed (the game sat on a blank screen), so it is checked here, once.
+    size_t missing = 0;
+    std::string first_missing;
+    for (const DiscFile& f : g_files) {
+        std::error_code ec;
+        if (std::filesystem::exists(f.path, ec))
+            continue;
+        if (missing++ == 0)
+            first_missing = f.path.string();
+    }
+    if (missing) {
+        Log("disc: %zu of %zu files missing from the export, first: %s", missing, g_files.size(),
+            first_missing.c_str());
+        return false;
+    }
     std::sort(g_files.begin(), g_files.end(),
               [](const DiscFile& a, const DiscFile& b) { return a.offset < b.offset; });
     Log("disc: %zu files mapped", g_files.size());

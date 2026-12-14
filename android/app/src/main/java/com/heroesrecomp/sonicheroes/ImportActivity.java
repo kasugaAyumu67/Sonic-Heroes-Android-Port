@@ -38,6 +38,10 @@ public class ImportActivity extends Activity {
     private native static int nativeExportPercent();
     private native static String nativeExportError();
 
+    // The export runs at most once per process: the activity can be recreated (rotation, going back to
+    // it) while the export is still running, and a second export into the same folder corrupts the copy.
+    private static volatile boolean sExportRunning;
+
     private TextView status;
     private ProgressBar progress;
     private Button button;
@@ -220,6 +224,9 @@ public class ImportActivity extends Activity {
 
     // Converts the disc in the native code, polling its progress for the bar.
     private void startExport(final File dir) {
+        if (sExportRunning)
+            return;
+        sExportRunning = true;
         button.setVisibility(View.GONE);
         progress.setVisibility(View.VISIBLE);
         progress.setIndeterminate(false);
@@ -228,6 +235,7 @@ public class ImportActivity extends Activity {
         try {
             System.loadLibrary("main");
         } catch (UnsatisfiedLinkError e) {
+            sExportRunning = false;
             showError("No se pudo cargar el motor del juego: " + e.getMessage());
             return;
         }
@@ -248,6 +256,7 @@ public class ImportActivity extends Activity {
             public void run() {
                 final boolean ok = nativeExport(dir.getAbsolutePath());
                 final String error = ok ? null : nativeExportError();
+                sExportRunning = false;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {

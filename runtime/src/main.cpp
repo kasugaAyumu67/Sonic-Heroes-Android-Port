@@ -844,9 +844,21 @@ static std::atomic<int> g_export_percent{0};
 static std::string g_export_error;
 
 // Converts the disc image in dir into game (returns false with a message in *error, never exits).
+// One export at a time. ImportActivity and the native game start can both ask for the export (the
+// activity runs it in a thread, and the game's own start runs it when game/ is still missing);
+// two exports writing and renaming the same folder left game/ without some files, and the game then
+// waited forever on a disc read that never completed (blank screen).
+static std::mutex g_export_mutex;
+
 bool AndroidExportDisc(const std::filesystem::path& dir, const std::filesystem::path& game, std::string* error) {
-    static const char* const kExts[] = {".iso", ".rvz", ".wia", ".ciso", ".gcz", ".gcm", ".wbfs"};
+    std::lock_guard<std::mutex> lock(g_export_mutex);
     std::error_code ec;
+    // A second caller waits here; when the first one finished, the game is already there.
+    if (std::filesystem::exists(game / "sys" / "main.dol", ec)) {
+        g_export_percent = 100;
+        return true;
+    }
+    static const char* const kExts[] = {".iso", ".rvz", ".wia", ".ciso", ".gcz", ".gcm", ".wbfs"};
     std::filesystem::path image;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec))
@@ -1026,8 +1038,16 @@ static int RunGameImpl() {
         Fatal("Can't read game/sys/fst.bin");
     if (!SetupBoot(game))
         Fatal("game/sys is incomplete");
-    if (!DvdInit(game))
+    if (!DvdInit(game)) {
+#ifdef __ANDROID__
+        // The copy is incomplete: drop its marker so the next launch exports the disc again.
+        std::error_code ec;
+        std::filesystem::remove(game / "sys" / "main.dol", ec);
+        Fatal("La copia del disco en el telefono esta incompleta. Se volvera a preparar al abrir el juego de nuevo.");
+#else
         Fatal("Can't map the disc file system");
+#endif
+    }
     ANDROID_TRACE("run: dvd ok");
 
     // clear_cache_on_exit (ini): the shader / pipeline caches in %APPDATA%\Sonic Heroes are deleted

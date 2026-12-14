@@ -394,9 +394,16 @@ void complete_fence(GxEvent& ev) {
     }
 }
 
+// Diagnostico de bloqueos: etapa del render thread y su argumento, leidos por el watchdog de main.cpp.
+// 0 fuera de process, 1 feed (FIFO), 2 display list (arg = bytes), 3 present, 4 fence, 5 sync.
+std::atomic<unsigned> g_proc_stage{0};
+std::atomic<unsigned long long> g_proc_arg{0};
+
 void process(GxChunk& c) {
     std::size_t pos = 0;
     for (const GxEvent& ev : c.events) {
+        g_proc_stage.store(1, std::memory_order_relaxed);
+        g_proc_arg.store(ev.fifo_offset - pos, std::memory_order_relaxed);
         {
             const auto t = PerfClock::now();
             feed(c.fifo.data() + pos, ev.fifo_offset - pos);
@@ -405,6 +412,8 @@ void process(GxChunk& c) {
         pos = ev.fifo_offset;
         switch (ev.type) {
         case GxEventType::Present: {
+            g_proc_stage.store(3, std::memory_order_relaxed);
+            g_proc_arg.store(0, std::memory_order_relaxed);
             pace_present(ev.issued_ns, static_cast<std::int64_t>(ev.sync_id));
             interp::note_retrace(ev.issued_ns);
             const auto t = PerfClock::now();
@@ -420,14 +429,20 @@ void process(GxChunk& c) {
             g_space_cv.notify_all();
             break;
         case GxEventType::DisplayList:
+            g_proc_stage.store(2, std::memory_order_relaxed);
+            g_proc_arg.store(ev.data_size, std::memory_order_relaxed);
             shadow_frontend_call_display_list(c.data.data() + ev.data_offset,
                                               static_cast<u32>(ev.data_size));
             break;
         case GxEventType::Fence:
+            g_proc_stage.store(4, std::memory_order_relaxed);
+            g_proc_arg.store(ev.sync_id, std::memory_order_relaxed);
             if (!ev.early)
                 complete_fence(const_cast<GxEvent&>(ev));
             break;
         case GxEventType::Sync:
+            g_proc_stage.store(5, std::memory_order_relaxed);
+            g_proc_arg.store(ev.sync_id, std::memory_order_relaxed);
             {
                 std::lock_guard lk(g_mutex);
                 g_sync_done = ev.sync_id;
@@ -436,9 +451,12 @@ void process(GxChunk& c) {
             break;
         }
     }
+    g_proc_stage.store(1, std::memory_order_relaxed);
+    g_proc_arg.store(c.fifo.size() - pos, std::memory_order_relaxed);
     const auto t = PerfClock::now();
     feed(c.fifo.data() + pos, c.fifo.size() - pos);
     g_perf_ms[0] += ms_since(t);
+    g_proc_stage.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -610,6 +628,11 @@ void dol_aurora_set_retrace_source(long long (*source)(void)) {
 unsigned long dol_aurora_render_tid() { return gx_aurora::g_render_os_tid; }
 unsigned long dol_aurora_game_tid() { return gx_aurora::g_game_os_tid; }
 unsigned long dol_aurora_present_tid() { return gx_aurora::g_present_os_tid; }
+
+void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg) {
+    *stage = gx_aurora::g_proc_stage.load(std::memory_order_relaxed);
+    *arg = gx_aurora::g_proc_arg.load(std::memory_order_relaxed);
+}
 
 void dol_aurora_render_status(unsigned long long* beat, int* phase) {
     *beat = gx_aurora::g_render_beat.load(std::memory_order_relaxed);

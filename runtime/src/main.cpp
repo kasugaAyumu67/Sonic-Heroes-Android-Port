@@ -53,6 +53,7 @@ extern "C" {
 #include <vector>
 
 extern "C" void dol_aurora_render_status(unsigned long long* beat, int* phase);  // aurora_gx_thread.cpp
+extern "C" void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg);  // aurora_gx_thread.cpp
 extern "C" unsigned long dol_aurora_render_tid();
 extern "C" unsigned long dol_aurora_game_tid();
 extern "C" unsigned long dol_aurora_present_tid();
@@ -506,6 +507,14 @@ void StartHangWatchdog() {
             static const char* const kPhase[] = {"esperando", "interpolacion", "GX", "eventos de ventana"};
             Log("cuelgue: render parado %.1f s (fase %s); juego en lr=%s r1=%08X", secs,
                 phase >= 0 && phase < 4 ? kPhase[phase] : "?", SymbolName(g_ctx.lr), g_ctx.r[1]);
+            {  // which GX stage process() is in, and its argument (feed: bytes of FIFO; DL: bytes)
+                static const char* const kStage[] = {"fuera de process", "feed FIFO", "display list",
+                                                     "present", "fence", "sync"};
+                unsigned st = 0;
+                unsigned long long arg = 0;
+                dol_aurora_proc_status(&st, &arg);
+                Log("cuelgue: etapa GX %s (arg %llu)", st < 6 ? kStage[st] : "?", arg);
+            }
 #ifdef _WIN32
             if (const unsigned long tid = dol_aurora_render_tid()) {
                 LogThreadStack(tid);

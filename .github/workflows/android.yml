@@ -95,8 +95,21 @@ jobs:
       - name: Add Rust target for nod (built from source for Android)
         run: rustup target add aarch64-linux-android
 
+      - name: Decode the signing key (repo secret ANDROID_KEYSTORE_B64, optional)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ci.jks"
+            echo "SH_KEYSTORE_FILE=$RUNNER_TEMP/ci.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build APK
         working-directory: android
+        env:
+          SH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug -PshPpcDir="${{ github.workspace }}/ppc" --no-daemon
 
       - uses: actions/upload-artifact@v4

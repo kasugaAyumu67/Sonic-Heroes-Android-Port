@@ -1,5 +1,6 @@
 #include "window.hpp"
 #include <algorithm>
+#include <cstdlib>
 
 #ifdef AURORA_ENABLE_GX
 #include "imgui.hpp"
@@ -474,15 +475,26 @@ bool is_presentable() noexcept {
 
 void set_surface_ready(bool ready) noexcept { g_surfaceReady.store(ready, std::memory_order_release); }
 
+// Android: the activity mutex is taken around every acquire/present. It can stall the render thread
+// while the Java side holds it, so it is off by default while this is tested (SH_SURFACE_LOCK=1 turns it on).
+#if defined(SDL_PLATFORM_ANDROID)
+static bool AndroidSurfaceLockOn() {
+  static const bool on = std::getenv("SH_SURFACE_LOCK") != nullptr;
+  return on;
+}
+#endif
+
 SurfaceLock::SurfaceLock() noexcept {
 #if defined(SDL_PLATFORM_ANDROID)
-  Android_LockActivityMutex();
+  if (AndroidSurfaceLockOn())
+    Android_LockActivityMutex();
 #endif
 }
 
 SurfaceLock::~SurfaceLock() {
 #if defined(SDL_PLATFORM_ANDROID)
-  Android_UnlockActivityMutex();
+  if (AndroidSurfaceLockOn())
+    Android_UnlockActivityMutex();
 #endif
 }
 

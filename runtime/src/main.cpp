@@ -1108,7 +1108,13 @@ static int RunGameImpl() {
     // Threaded GX (default): the game runs on its own thread and only queues GX FIFO bytes;
     // this thread (window/WebGPU owner) parses, renders and presents in parallel.
     // SH_GX_SINGLE_THREAD=1 keeps the old single-thread path.
-    if (!plat::HasEnv("SH_GX_SINGLE_THREAD")) {
+    // Android: single-thread by default (no env vars there); SH_GX_THREADED=1 turns the threaded path on.
+#if defined(__ANDROID__)
+    const bool singleThread = !plat::HasEnv("SH_GX_THREADED");
+#else
+    const bool singleThread = plat::HasEnv("SH_GX_SINGLE_THREAD");
+#endif
+    if (!singleThread) {
         dol_aurora_set_retrace_source([] { return LastRetraceSteadyNs(); });
         dol_aurora_set_present_callback([] {
             PerfPresent();

@@ -897,15 +897,22 @@ static int RunGameImpl() {
         Fatal("Can't reserve guest memory");
     ANDROID_TRACE("run: memory ok");
     MachineInit();
+    ANDROID_TRACE("run: machine ok");
     FuncTableInit();
+    ANDROID_TRACE("run: functable ok");
     CoopInit();
+    ANDROID_TRACE("run: coop ok");
     ThreadsInit();
+    ANDROID_TRACE("run: threads ok");
     if (!LoadDol(dol))
         Fatal("main.dol is malformed");
+    ANDROID_TRACE("run: load dol ok");
     if (!DvdPrepare(game, exe_dir / "mods", g_settings.mods))
         Fatal("Can't read game/sys/fst.bin");
+    ANDROID_TRACE("run: dvd prepare ok");
     if (!SetupBoot(game))
         Fatal("game/sys is incomplete");
+    ANDROID_TRACE("run: boot ok");
     if (!DvdInit(game))
         Fatal("Can't map the disc file system");
     ANDROID_TRACE("run: dvd ok");

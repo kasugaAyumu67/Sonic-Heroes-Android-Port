@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <span>
+extern "C" void dol_aurora_mark(unsigned code);  // diagnostico de present (aurora_gx_thread.cpp)
 
 #if GXRUNTIME_HAS_AURORA_RECOMP
 // gxcore substrate submission lives in the Aurora fork (lib/gfx/gxcore_draw.cpp),
@@ -612,6 +613,7 @@ void aurora_backend_present_impl(void) {
         return;
 #if GXRUNTIME_HAS_AURORA_RECOMP
     if (gx_aurora::g_gx_core_enabled && !gx_aurora::g_shadow_frontend_failed)
+        dol_aurora_mark(10);  // flush del nucleo GX
         gx_aurora::g_core_sink.flush_frame();
     if (gx_aurora::g_shadow_frontend_failed) {
         // A rejected FIFO/display list used to stop all GX parsing for good (every later frame
@@ -654,6 +656,7 @@ void aurora_backend_present_impl(void) {
     }
 #endif
     if (gx_aurora::g_frame_open) {
+        dol_aurora_mark(11);  // fin de frame (aurora_end_frame)
         aurora_end_frame();
         gx_aurora::g_frame_open = false;
     }

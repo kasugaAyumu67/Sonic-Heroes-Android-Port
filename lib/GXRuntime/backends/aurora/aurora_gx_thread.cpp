@@ -629,6 +629,10 @@ unsigned long dol_aurora_render_tid() { return gx_aurora::g_render_os_tid; }
 unsigned long dol_aurora_game_tid() { return gx_aurora::g_game_os_tid; }
 unsigned long dol_aurora_present_tid() { return gx_aurora::g_present_os_tid; }
 
+void dol_aurora_mark(unsigned code) {
+    gx_aurora::g_proc_stage.store(code, std::memory_order_relaxed);
+}
+
 void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg) {
     *stage = gx_aurora::g_proc_stage.load(std::memory_order_relaxed);
     *arg = gx_aurora::g_proc_arg.load(std::memory_order_relaxed);

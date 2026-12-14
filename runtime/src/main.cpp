@@ -508,12 +508,14 @@ void StartHangWatchdog() {
             Log("cuelgue: render parado %.1f s (fase %s); juego en lr=%s r1=%08X", secs,
                 phase >= 0 && phase < 4 ? kPhase[phase] : "?", SymbolName(g_ctx.lr), g_ctx.r[1]);
             {  // which GX stage process() is in, and its argument (feed: bytes of FIFO; DL: bytes)
-                static const char* const kStage[] = {"fuera de process", "feed FIFO", "display list",
-                                                     "present", "fence", "sync"};
+                static const char* const kStage[] = {
+                    "fuera de process", "feed FIFO", "display list", "present", "fence", "sync",
+                    "present: drenar worker", "present: pedir textura swapchain", "present: Submit GPU",
+                    "present: Present()", "present: flush GX", "present: fin de frame"};
                 unsigned st = 0;
                 unsigned long long arg = 0;
                 dol_aurora_proc_status(&st, &arg);
-                Log("cuelgue: etapa GX %s (arg %llu)", st < 6 ? kStage[st] : "?", arg);
+                Log("cuelgue: etapa GX %s (arg %llu)", st < 12 ? kStage[st] : "?", arg);
             }
 #ifdef _WIN32
             if (const unsigned long tid = dol_aurora_render_tid()) {

@@ -38,6 +38,7 @@
 
 // Recomp options menu bridge (filled by the game runtime).
 #include "pc_menu.hpp"
+extern "C" void dol_aurora_mark(unsigned code);  // diagnostico de present (aurora_gx_thread.cpp)
 static const AuroraRecompMenu* g_recompMenu = nullptr;
 extern "C" void aurora_set_recomp_menu(const AuroraRecompMenu* menu) { g_recompMenu = menu; }
 // Drop profiler (runtime perf.cpp): every present to the screen, from the thread that submits it.
@@ -643,6 +644,7 @@ void end_frame() noexcept {
     const bool async = gfx::submit_async();
     const uint64_t ptId = gfx::render_worker::g_curFrameId;
     gfx::ptrace_mark(ptId, 2);
+    dol_aurora_mark(6);  // espera a drenar el worker
     gfx::render_worker::drain_submit();
     gfx::ptrace_mark(ptId, 3);
     wgpu::Texture currentTexture;
@@ -653,6 +655,7 @@ void end_frame() noexcept {
       if (!hold && window::is_presentable() && g_surface) {
         ZoneScopedN("Acquire texture");
         wgpu::SurfaceTexture surfaceTexture;
+        dol_aurora_mark(7);  // pide textura del swapchain
         g_surface.GetCurrentTexture(&surfaceTexture);
         surfaceStatus = surfaceTexture.status;
         gfx::ptrace_mark(ptId, 4);
@@ -755,6 +758,7 @@ void end_frame() noexcept {
           const auto pf0 = std::chrono::steady_clock::now();
           {
             ZoneScopedN("Queue Submit");
+            dol_aurora_mark(8);  // Submit de comandos GPU
             g_queue.Submit(1, &buffer);
 #ifndef _WIN32
             // Debug: SH_GPU_SYNC=1 waits for the GPU after every frame (hazard isolation).
@@ -778,6 +782,7 @@ void end_frame() noexcept {
             {
               window::SurfaceLock surfaceLock;
               if (window::is_presentable()) {
+                dol_aurora_mark(9);  // Present() del swapchain
                 status = g_surface.Present();
               }
             }

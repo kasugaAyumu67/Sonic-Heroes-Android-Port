@@ -39,7 +39,8 @@ void dol_aurora_shutdown(void);
 // Returns game_main's result once it exits.
 int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_size);
 bool dol_aurora_gx_threaded(void);
-void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg);  // render thread stage (watchdog)
+void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg);
+void dol_aurora_mark(unsigned code);  // diagnostico: sub-etapa de present (watchdog)
 // Blocks the game thread until the render thread has consumed all GX
 // commands written so far (GXDrawDone semantics).
 void dol_aurora_gx_sync(void);

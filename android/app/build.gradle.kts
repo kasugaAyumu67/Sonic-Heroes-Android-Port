@@ -7,6 +7,10 @@ plugins {
 val shPpcDir: String = (project.findProperty("shPpcDir") as String?)
     ?: throw GradleException("Pass -PshPpcDir=<path to recompiled ppc/ directory>")
 
+// A fixed signing key (from CI secrets) lets a new build install over the old one without
+// uninstalling. Without it the debug key is used, which changes on every CI run.
+val ciKeystore: String? = System.getenv("SH_KEYSTORE_FILE")
+
 android {
     namespace = "com.heroesrecomp.sonicheroes"
     compileSdk = 35
@@ -40,7 +44,22 @@ android {
         }
     }
 
+    signingConfigs {
+        if (ciKeystore != null) {
+            create("ci") {
+                storeFile = file(ciKeystore)
+                storePassword = System.getenv("SH_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("SH_KEY_ALIAS")
+                keyPassword = System.getenv("SH_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            if (ciKeystore != null)
+                signingConfig = signingConfigs.getByName("ci")
+        }
         release {
             isMinifyEnabled = false
         }

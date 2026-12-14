@@ -291,6 +291,10 @@ std::string Shown(const std::string& tag) { return tag.size() > 1 && (tag[0] == 
 }  // namespace
 
 bool UpdateCheck(const std::filesystem::path& exe_dir) {
+#ifdef __ANDROID__
+    (void)exe_dir;
+    return false;  // Android: no desktop updater (popen/fork/curl do not exist there)
+#endif
     // RecompLauncher installs and updates the game itself: no check while it started us. The ini
     // is not touched, so the game started by hand still checks.
     if (!g_settings.update_check || plat::HasEnv("SH_NO_UPDATE") || plat::FromRecompLauncher())

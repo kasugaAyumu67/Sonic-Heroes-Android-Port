@@ -1,27 +1,26 @@
 name: Android (arm64)
 
 # Builds an arm64 debug APK from the user's own disc.
-# Required secret: GAME_DISC_URL = a direct download URL of the user's Sonic Heroes
-# G9SE8P disc image (ISO / RVZ / etc.). Nothing from the disc is ever committed or printed.
+# Required secret: HEROES_DATA_TOKEN = a fine-grained token with read access to the private repo
+# KasugaAyumu67/HeroesData, whose latest release holds the user's Sonic Heroes G9SE8P .rvz.
+# Nothing from the disc is ever committed or printed.
 # The resulting APK contains code derived from the game: keep artifacts private.
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [main]
+  workflow_dispatch:   # manual runs only
 
 jobs:
   build-apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      GAME_DISC_URL: ${{ secrets.GAME_DISC_URL }}
+      GH_TOKEN: ${{ secrets.HEROES_DATA_TOKEN }}
       SH_BUILD_DIR: ${{ github.workspace }}/host-build
     steps:
       - name: Check secret
         run: |
-          if [ -z "$GAME_DISC_URL" ]; then
-            echo "::error::Missing secret GAME_DISC_URL"; exit 1
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Missing secret HEROES_DATA_TOKEN"; exit 1
           fi
 
       - uses: actions/checkout@v4
@@ -33,15 +32,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang ninja-build pkg-config \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxtst-dev libxss-dev \
             libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev libudev-dev \
             libdrm-dev libgbm-dev libgl-dev libdbus-1-dev zstd
 
-      - name: Download disc (from secret URL)
+      - name: Download disc (.rvz from the private HeroesData release)
         run: |
-          EXT=$(basename "${GAME_DISC_URL%%\?*}" | grep -oE '\.[A-Za-z0-9]+$' || echo .rvz)
-          curl -fL --retry 3 --no-progress-meter -o "disc${EXT}" "$GAME_DISC_URL"
-          echo "DISC_FILE=disc${EXT}" >> "$GITHUB_ENV"
+          gh release download --repo KasugaAyumu67/HeroesData --pattern '*.rvz' --dir disc-dl --clobber
+          mapfile -t files < <(ls disc-dl/*.rvz 2>/dev/null)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one .rvz in the latest HeroesData release, found ${#files[@]}"; exit 1
+          fi
+          mv "${files[0]}" disc.rvz
+          rm -rf disc-dl
+          echo "DISC_FILE=disc.rvz" >> "$GITHUB_ENV"
 
       - name: Build host tools (shexport, heroesrecomp)
         run: |
@@ -51,8 +55,8 @@ jobs:
 
       - name: Export disc and recompile main.dol to C++
         run: |
-          "$SH_BUILD_DIR/main/bin/shexport" "$DISC_FILE" game
-          "$SH_BUILD_DIR/main/bin/heroesrecomp" game/sys/main.dol config/G9SE8P.map ppc config/recomp.ini
+          "$SH_BUILD_DIR/bin/shexport" "$DISC_FILE" game
+          "$SH_BUILD_DIR/bin/heroesrecomp" game/sys/main.dol config/G9SE8P.map ppc config/recomp.ini
           rm -f "$DISC_FILE"   # don't keep the disc on the runner longer than needed
 
       - name: Set up Java
@@ -61,23 +65,51 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and NDK
-        uses: android-actions/setup-android@v3
-      - run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
+      - name: Install Android SDK packages (platform, build-tools, NDK, CMake)
+        run: |
+          # The runner already ships the Android SDK in $ANDROID_HOME; setup-android@v3 failed
+          # on its own license check, so the licenses are accepted here instead.
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
 
       - name: Copy SDL3 Java glue into the Android project
         run: |
           mkdir -p android/app/src/main/java
           cp -r lib/SDL/android-project/app/src/main/java/. android/app/src/main/java/
+          # SDL3 is linked into libmain.so (static): drop "SDL3" from SDLActivity.getLibraries().
+          sed -i '/protected String\[\] getLibraries/,/^    }/ s/"SDL3",//' android/app/src/main/java/org/libsdl/app/SDLActivity.java
+          grep -n "SDL3\"," android/app/src/main/java/org/libsdl/app/SDLActivity.java || echo "SDL3 removed from getLibraries"
+          # SDL's own Gradle wrapper jar fails setup-gradle's wrapper validation; the APK is built with our android/ project.
+          rm -rf lib/SDL/android-project/gradle lib/SDL/android-project/gradlew lib/SDL/android-project/gradlew.bat
+
+      - name: Pack the HD font and button art (SonicHeroes.pak, our own drawings) into the APK
+        run: |
+          mkdir -p android/app/src/main/assets
+          python3 tools/make_pak.py android/app/src/main/assets/SonicHeroes.pak assets/pak
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
 
+      - name: Add Rust target for nod (built from source for Android)
+        run: rustup target add aarch64-linux-android
+
+      - name: Decode the signing key (repo secret ANDROID_KEYSTORE_B64, optional)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ci.jks"
+            echo "SH_KEYSTORE_FILE=$RUNNER_TEMP/ci.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build APK
         working-directory: android
+        env:
+          SH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug -PshPpcDir="${{ github.workspace }}/ppc" --no-daemon
 
       - uses: actions/upload-artifact@v4

@@ -476,6 +476,7 @@ void SettingsLoad(const std::filesystem::path& path) {
             s.window_height = 900;
         }
     }
+    Log("settings: language=%s LANG=%s", kLanguageCodes[std::clamp(s.language, 0, 4)], std::getenv("LANG") ? std::getenv("LANG") : "(unset)");
     Log("settings: aspect=%d internal=%.1f window=%ux%u fullscreen=%d vsync=%d msaa=%u", (int)s.aspect,
         s.internal_scale, s.window_width, s.window_height, s.fullscreen, s.vsync, s.msaa);
 }

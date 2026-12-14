@@ -6,11 +6,14 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.io.File;
@@ -20,9 +23,9 @@ import java.io.OutputStream;
 import java.util.Locale;
 
 /**
- * First screen of the app. When the game isn't installed yet and no disc image is in the
- * app's folder, it asks for the player's Sonic Heroes disc and copies it there. Then it starts
- * the game, which exports the disc on its first run.
+ * First screen of the app. It installs the game in three steps, each shown with a progress bar:
+ * the player picks the disc, the disc is copied into the app's folder, and the native code converts
+ * it (once). Then the game starts. Later launches go straight to the game.
  */
 public class ImportActivity extends Activity {
 
@@ -31,18 +34,27 @@ public class ImportActivity extends Activity {
     private static final int BUFFER_SIZE = 1 << 20;
     private static final long PROGRESS_STEP = 64L << 20;
 
+    private native static boolean nativeExport(String dir);
+    private native static int nativeExportPercent();
+    private native static String nativeExportError();
+
     private TextView status;
+    private ProgressBar progress;
     private Button button;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private volatile boolean exporting;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         File dir = filesDir();
-        if (new File(dir, "game/sys/main.dol").exists() || hasDiscImage(dir)) {
+        if (new File(dir, "game/sys/main.dol").exists()) {
             startGame();
             return;
         }
         buildUi();
+        if (hasDiscImage(dir))
+            startExport(dir);
     }
 
     private File filesDir() {
@@ -72,6 +84,12 @@ public class ImportActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setPadding(0, pad / 2, 0, pad / 2);
         root.addView(status);
+
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setVisibility(View.GONE);
+        root.addView(progress, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
         button = new Button(this);
         button.setText("Elegir disco");
@@ -103,6 +121,8 @@ public class ImportActivity extends Activity {
 
     private void importDisc(final Uri uri) {
         button.setEnabled(false);
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(true);
         status.setText("Copiando disco...");
         new Thread(new Runnable() {
             @Override
@@ -112,7 +132,7 @@ public class ImportActivity extends Activity {
                     String name = displayName(uri);
                     if (name == null || !isImageName(name))
                         throw new Exception("El archivo debe ser ISO, RVZ, WIA, CISO, GCZ, GCM o WBFS.");
-                    File dir = filesDir();
+                    final File dir = filesDir();
                     dir.mkdirs();
                     for (File old : dir.listFiles()) {
                         if (old.isFile() && isImageName(old.getName()))
@@ -126,7 +146,7 @@ public class ImportActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            startGame();
+                            startExport(dir);
                         }
                     });
                 } catch (final Exception e) {
@@ -135,8 +155,7 @@ public class ImportActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            status.setText("Error: " + e.getMessage());
-                            button.setEnabled(true);
+                            showError(e.getMessage());
                         }
                     });
                 }
@@ -148,6 +167,7 @@ public class ImportActivity extends Activity {
         long total = sizeOf(uri);
         long done = 0;
         long nextReport = PROGRESS_STEP;
+        long lastPercent = -1;
         byte[] buf = new byte[BUFFER_SIZE];
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream out = new FileOutputStream(dst)) {
@@ -157,11 +177,13 @@ public class ImportActivity extends Activity {
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
                 done += n;
+                if (total > 0 && done * 100 / total != lastPercent) {
+                    lastPercent = done * 100 / total;
+                    progressAsync(lastPercent, String.format(Locale.US, "Copiando disco... %d%%", lastPercent));
+                }
                 if (done >= nextReport) {
                     nextReport += PROGRESS_STEP;
-                    final String text = total > 0
-                            ? String.format(Locale.US, "Copiando disco... %d%%", done * 100 / total)
-                            : String.format(Locale.US, "Copiando disco... %d MB", done >> 20);
+                    final String text = String.format(Locale.US, "Copiando disco... %d MB", done >> 20);
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -171,6 +193,69 @@ public class ImportActivity extends Activity {
                 }
             }
         }
+    }
+
+    private void progressAsync(final long percent, final String text) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                progress.setIndeterminate(false);
+                progress.setProgress((int) percent);
+                status.setText(text);
+            }
+        });
+    }
+
+    // Converts the disc in the native code, polling its progress for the bar.
+    private void startExport(final File dir) {
+        button.setVisibility(View.GONE);
+        progress.setVisibility(View.VISIBLE);
+        progress.setIndeterminate(false);
+        progress.setProgress(0);
+        status.setText("Preparando el juego (solo la primera vez)...");
+        try {
+            System.loadLibrary("main");
+        } catch (UnsatisfiedLinkError e) {
+            showError("No se pudo cargar el motor del juego: " + e.getMessage());
+            return;
+        }
+        exporting = true;
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!exporting)
+                    return;
+                int p = nativeExportPercent();
+                progress.setProgress(p);
+                status.setText(String.format(Locale.US, "Preparando el juego (solo la primera vez)... %d%%", p));
+                handler.postDelayed(this, 500);
+            }
+        });
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean ok = nativeExport(dir.getAbsolutePath());
+                final String error = ok ? null : nativeExportError();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        exporting = false;
+                        if (ok)
+                            startGame();
+                        else
+                            showError(error);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showError(String message) {
+        exporting = false;
+        progress.setVisibility(View.GONE);
+        status.setText("Error: " + message);
+        button.setVisibility(View.VISIBLE);
+        button.setEnabled(true);
     }
 
     private String displayName(Uri uri) {

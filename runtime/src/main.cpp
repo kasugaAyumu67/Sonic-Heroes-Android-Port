@@ -21,6 +21,7 @@ extern "C" {
 
 #include "platform.h"
 #ifdef __ANDROID__
+#include <jni.h>
 #include "disc_export.hpp"
 #endif
 
@@ -780,7 +781,12 @@ static int RunPrecompile() {
 #ifdef __ANDROID__
 // Android has no installer window. The player copies the disc image (ISO, RVZ, WIA, CISO, GCZ, WBFS)
 // into the app's files folder; it is exported to game/ on the first launch and later launches skip this.
-void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::path& game) {
+// Export progress (0-100) and the last error, read by the import screen through JNI.
+static std::atomic<int> g_export_percent{0};
+static std::string g_export_error;
+
+// Converts the disc image in dir into game (returns false with a message in *error, never exits).
+bool AndroidExportDisc(const std::filesystem::path& dir, const std::filesystem::path& game, std::string* error) {
     static const char* const kExts[] = {".iso", ".rvz", ".wia", ".ciso", ".gcz", ".gcm", ".wbfs"};
     std::error_code ec;
     std::filesystem::path image;
@@ -793,36 +799,71 @@ void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::
             if (image.empty() && ext == e)
                 image = entry.path();
     }
-    if (image.empty())
-        Fatal("Sonic Heroes disc image not found. Copy your G9SE8P disc image (ISO, RVZ, WIA, CISO or GCZ) to:\n%s\n"
-              "and start the game again.",
-              dir.string().c_str());
-    std::string error;
+    if (image.empty()) {
+        *error = "No hay imagen del disco en " + dir.string() + " (ISO, RVZ, WIA, CISO o GCZ).";
+        return false;
+    }
     ::heroes::DiscInfo info;
-    if (!::heroes::ReadDiscInfo(image, &info, &error))
-        Fatal("Can't read %s: %s", image.string().c_str(), error.c_str());
-    if (info.game_id != "G9SE8P")
-        Fatal("%s is %s, not Sonic Heroes NTSC-U (G9SE8P).", image.string().c_str(), info.game_id.c_str());
+    if (!::heroes::ReadDiscInfo(image, &info, error))
+        return false;
+    if (info.game_id != "G9SE8P") {
+        *error = image.string() + " es " + info.game_id + ", no Sonic Heroes NTSC-U (G9SE8P).";
+        return false;
+    }
     Log("disc: %s (%s), exporting to %s", image.string().c_str(), info.game_id.c_str(), game.string().c_str());
     std::filesystem::path staging = game;
     staging += ".partial";
     std::filesystem::remove_all(staging, ec);
+    g_export_percent = 0;
     const bool ok = ::heroes::ExportDisc(
         image, staging, "G9SE8P",
         [](uint32_t done, uint32_t total, const std::string& path) {
+            g_export_percent = total ? (int)((uint64_t)done * 100 / total) : 0;
             if (done % 100 == 0 || done == total)
                 Log("export %u/%u %s", done, total, path.c_str());
             return true;
         },
-        &error);
+        error);
     if (!ok) {
         std::filesystem::remove_all(staging, ec);
-        Fatal("Export failed: %s", error.c_str());
+        *error = "Export failed: " + *error;
+        return false;
     }
     std::filesystem::remove_all(game, ec);
     std::filesystem::rename(staging, game, ec);
-    if (ec)
-        Fatal("Can't install the export in %s: %s", game.string().c_str(), ec.message().c_str());
+    if (ec) {
+        *error = "Can't install the export in " + game.string() + ": " + ec.message();
+        return false;
+    }
+    g_export_percent = 100;
+    return true;
+}
+
+void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::path& game) {
+    std::string error;
+    if (!AndroidExportDisc(dir, game, &error))
+        Fatal("%s", error.c_str());
+}
+
+// JNI, called by ImportActivity so the export runs under a progress bar before the game starts.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExport(JNIEnv* env, jclass, jstring jdir) {
+    const char* utf = env->GetStringUTFChars(jdir, nullptr);
+    const std::filesystem::path dir = utf ? std::filesystem::path(utf) : std::filesystem::path();
+    if (utf)
+        env->ReleaseStringUTFChars(jdir, utf);
+    g_export_error.clear();
+    return AndroidExportDisc(dir, dir / "game", &g_export_error) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExportPercent(JNIEnv*, jclass) {
+    return g_export_percent.load();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExportError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_export_error.c_str());
 }
 #endif
 

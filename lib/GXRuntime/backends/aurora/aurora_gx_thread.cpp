@@ -398,6 +398,8 @@ void complete_fence(GxEvent& ev) {
 // 0 fuera de process, 1 feed (FIFO), 2 display list (arg = bytes), 3 present, 4 fence, 5 sync.
 std::atomic<unsigned> g_proc_stage{0};
 std::atomic<unsigned long long> g_proc_arg{0};
+// Etapa del worker de render (end-frame: Submit / Present), separada de la del hilo de render.
+std::atomic<unsigned> g_worker_stage{0};
 
 void process(GxChunk& c) {
     std::size_t pos = 0;
@@ -631,6 +633,14 @@ unsigned long dol_aurora_present_tid() { return gx_aurora::g_present_os_tid; }
 
 void dol_aurora_mark(unsigned code) {
     gx_aurora::g_proc_stage.store(code, std::memory_order_relaxed);
+}
+
+void dol_aurora_worker_mark(unsigned code) {
+    gx_aurora::g_worker_stage.store(code, std::memory_order_relaxed);
+}
+
+void dol_aurora_worker_status(unsigned* stage) {
+    *stage = gx_aurora::g_worker_stage.load(std::memory_order_relaxed);
 }
 
 void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg) {

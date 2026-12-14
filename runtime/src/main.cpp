@@ -54,6 +54,7 @@ extern "C" {
 
 extern "C" void dol_aurora_render_status(unsigned long long* beat, int* phase);  // aurora_gx_thread.cpp
 extern "C" void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg);  // aurora_gx_thread.cpp
+extern "C" void dol_aurora_worker_status(unsigned* stage);  // aurora_gx_thread.cpp
 extern "C" unsigned long dol_aurora_render_tid();
 extern "C" unsigned long dol_aurora_game_tid();
 extern "C" unsigned long dol_aurora_present_tid();
@@ -515,7 +516,12 @@ void StartHangWatchdog() {
                 unsigned st = 0;
                 unsigned long long arg = 0;
                 dol_aurora_proc_status(&st, &arg);
-                Log("cuelgue: etapa GX %s (arg %llu)", st < 12 ? kStage[st] : "?", arg);
+                unsigned wst = 0;
+                dol_aurora_worker_status(&wst);
+                static const char* const kWorker[] = {"ninguna", "drenar worker", "textura swapchain",
+                                                      "Submit GPU", "Present()"};
+                Log("cuelgue: etapa GX render %s (arg %llu); worker %s", st < 12 ? kStage[st] : "?", arg,
+                    wst < 5 ? kWorker[wst] : "?");
             }
 #ifdef _WIN32
             if (const unsigned long tid = dol_aurora_render_tid()) {

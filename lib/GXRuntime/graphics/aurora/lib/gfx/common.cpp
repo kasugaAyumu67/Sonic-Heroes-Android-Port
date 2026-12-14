@@ -1326,7 +1326,12 @@ void shutdown() {
   }
 }
 
-static bool wait_for_staging_buffer(size_t slot) {
+// Limite de espera para abrir un frame. Si la GPU no libera un slot o no mapea un buffer en este
+// tiempo, begin_frame devuelve false y el frame se salta, en vez de bloquear el hilo de render
+// (y con el, al juego) indefinidamente.
+constexpr auto FrameWaitLimit = std::chrono::seconds{2};
+
+static bool wait_for_staging_buffer(size_t slot, PresentClock::time_point deadline) {
   ZoneScopedN("Wait for buffer map");
   map_staging_buffer(slot);
   while (true) {
@@ -1335,6 +1340,12 @@ static bool wait_for_staging_buffer(size_t slot) {
       return true;
     }
     if (mappingState == BufferMapState::Unmapped) {
+      return false;
+    }
+    if (PresentClock::now() >= deadline) {
+      static int s_timeouts = 0;
+      if (++s_timeouts <= 5)
+        Log.warn("staging buffer {} not mapped after {} s: frame skipped", slot, FrameWaitLimit.count());
       return false;
     }
     wait_for_slot_progress(g_stagingSlots, SIZE_MAX, std::chrono::milliseconds{1});
@@ -1346,10 +1357,17 @@ static bool wait_for_staging_buffer(size_t slot) {
 // choppier than v0.7, #70).
 bool g_deepFrameQueue = false;
 
-static size_t acquire_frame_slot() {
+static std::optional<size_t> acquire_frame_slot() {
   ZoneScopedN("Acquire frame slot");
   const auto waitStart = PresentClock::now();
+  const auto deadline = waitStart + FrameWaitLimit;
   while (true) {
+    if (PresentClock::now() >= deadline) {
+      static int s_timeouts = 0;
+      if (++s_timeouts <= 5)
+        Log.warn("no free frame slot after {} s: frame skipped", FrameWaitLimit.count());
+      return std::nullopt;
+    }
     if (!g_deepFrameQueue && g_frameSlots.free_count() < FrameSlotCount - 1) {
       wait_for_slot_progress(g_frameSlots, FrameSlotCount - 1, std::chrono::microseconds{100});
       continue;
@@ -1366,12 +1384,19 @@ static size_t acquire_frame_slot() {
 
 static std::optional<size_t> acquire_mapped_staging_buffer() {
   ZoneScopedN("Acquire mapped staging buffer");
+  const auto deadline = PresentClock::now() + FrameWaitLimit;
   while (true) {
     if (auto slot = g_stagingSlots.try_acquire()) {
-      if (wait_for_staging_buffer(*slot)) {
+      if (wait_for_staging_buffer(*slot, deadline)) {
         return *slot;
       }
       g_stagingSlots.release(*slot);
+      return std::nullopt;
+    }
+    if (PresentClock::now() >= deadline) {
+      static int s_timeouts = 0;
+      if (++s_timeouts <= 5)
+        Log.warn("no free staging buffer after {} s: frame skipped", FrameWaitLimit.count());
       return std::nullopt;
     }
     wait_for_slot_progress(g_stagingSlots, 1, std::chrono::microseconds{100});
@@ -1388,7 +1413,11 @@ bool begin_frame() {
   if (!g_texHashHold)
     g_texHashFrame = g_frameCounter;
   // pace_frame_start();
-  const size_t frameSlot = acquire_frame_slot();
+  const auto frameSlotOpt = acquire_frame_slot();
+  if (!frameSlotOpt) {
+    return false;
+  }
+  const size_t frameSlot = *frameSlotOpt;
   const auto stagingSlot = acquire_mapped_staging_buffer();
   if (!stagingSlot) {
     g_frameSlots.release(frameSlot);

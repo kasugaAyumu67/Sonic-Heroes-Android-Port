@@ -40,7 +40,9 @@ void dol_aurora_shutdown(void);
 int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_size);
 bool dol_aurora_gx_threaded(void);
 void dol_aurora_proc_status(unsigned* stage, unsigned long long* arg);
-void dol_aurora_mark(unsigned code);  // diagnostico: sub-etapa de present (watchdog)
+void dol_aurora_mark(unsigned code);  // diagnostico: etapa del hilo de render (present)
+void dol_aurora_worker_mark(unsigned code);  // diagnostico: etapa del worker de render
+void dol_aurora_worker_status(unsigned* stage);
 // Blocks the game thread until the render thread has consumed all GX
 // commands written so far (GXDrawDone semantics).
 void dol_aurora_gx_sync(void);

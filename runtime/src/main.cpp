@@ -22,6 +22,7 @@ extern "C" {
 #include "platform.h"
 #ifdef __ANDROID__
 #include <jni.h>
+#include <aurora/aurora.h>
 #include "disc_export.hpp"
 #endif
 
@@ -998,8 +999,16 @@ static int RunGameImpl() {
 #endif
     char arg0[] = "SonicHeroes";
     char* argv[] = {arg0, nullptr};
+#ifdef __ANDROID__
+    // Renderer setup lines (GPU name, surface format, errors) go to android-stdio.log at info level.
+    aurora_set_log_level(LOG_INFO);
+    ANDROID_TRACE("run: renderer init");
+#endif
     if (!dol_aurora_initialize(1, argv, &cfg))
         Fatal("Can't initialize the renderer (WebGPU)");
+#ifdef __ANDROID__
+    ANDROID_TRACE("run: renderer ok");
+#endif
     {
         static const char* const kNames[] = {"auto", "d3d11", "d3d12", "metal", "vulkan", "opengl", "opengles", "webgpu", "null"};
         const int b = aurora_get_backend();

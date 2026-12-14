@@ -22,7 +22,6 @@ extern "C" {
 #include "platform.h"
 #ifdef __ANDROID__
 #include <jni.h>
-#include <aurora/aurora.h>
 #include "disc_export.hpp"
 #endif
 
@@ -71,6 +70,9 @@ void NoteGameBeat() {
     g_game_beat.fetch_add(1, std::memory_order_relaxed);
 }
 extern "C" int aurora_get_backend(void);
+#ifdef __ANDROID__
+extern "C" void aurora_set_log_level(int level);  // AuroraLogLevel: 1 = LOG_INFO
+#endif
 extern "C" const char* aurora_get_gpu_info(void);
 
 namespace {
@@ -1001,7 +1003,7 @@ static int RunGameImpl() {
     char* argv[] = {arg0, nullptr};
 #ifdef __ANDROID__
     // Renderer setup lines (GPU name, surface format, errors) go to android-stdio.log at info level.
-    aurora_set_log_level(LOG_INFO);
+    aurora_set_log_level(1);  // LOG_INFO
     ANDROID_TRACE("run: renderer init");
 #endif
     if (!dol_aurora_initialize(1, argv, &cfg))

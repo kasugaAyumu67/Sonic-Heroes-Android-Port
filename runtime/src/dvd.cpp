@@ -2,6 +2,7 @@
 // files they came from through the disc's own FST (game/sys/fst.bin).
 #include "runtime.h"
 
+#include <cctype>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -100,9 +101,11 @@ namespace {
 std::vector<uint8_t> g_fst;                      // disc FST, mod files patched in
 std::vector<std::filesystem::path> g_override;   // per FST entry: mod file serving it
 
-std::wstring LowerW(std::wstring s) {
-    for (wchar_t& c : s)
-        c = (wchar_t)towlower(c);
+// ASCII-only lower case on narrow strings: wide strings and path::wstring() go through std::locale,
+// which bionic doesn't provide for every locale ("locale not supported").
+std::string LowerS(std::string s) {
+    for (char& c : s)
+        c = (char)std::tolower((unsigned char)c);
     return s;
 }
 
@@ -127,13 +130,13 @@ void ApplyFileMods(const std::filesystem::path& mods_dir) {
         return;
     const char* strings = (const char*)g_fst.data() + count * 12;
     const size_t strings_size = g_fst.size() - count * 12;
-    std::map<std::wstring, uint32_t> by_path;  // lower-case disc path ("files/x/y") -> entry
+    std::map<std::string, uint32_t> by_path;  // lower-case disc path ("files/x/y") -> entry
     uint64_t disc_end = 0x57058000ull;          // GameCube disc size
     struct Dir {
-        std::wstring path;
+        std::string path;
         uint32_t end;
     };
-    std::vector<Dir> stack{{L"", count}};
+    std::vector<Dir> stack{{"", count}};
     for (uint32_t i = 1; i < count; i++) {
         while (stack.size() > 1 && i >= stack.back().end)
             stack.pop_back();
@@ -141,12 +144,12 @@ void ApplyFileMods(const std::filesystem::path& mods_dir) {
         const uint32_t name_off = Be32(e) & 0x00FFFFFFu;
         if (name_off >= strings_size)
             return;
-        const std::wstring name = FstName(std::string(strings + name_off)).wstring();
-        const std::wstring path = stack.back().path.empty() ? name : stack.back().path + L"/" + name;
+        const std::string name = FstName(std::string(strings + name_off)).string();
+        const std::string path = stack.back().path.empty() ? name : stack.back().path + "/" + name;
         if (e[0] != 0) {
             stack.push_back({path, Be32(e + 8)});
         } else {
-            by_path[LowerW(path)] = i;
+            by_path[LowerS(path)] = i;
             disc_end = std::max<uint64_t>(disc_end, (uint64_t)Be32(e + 4) + Be32(e + 8));
         }
     }
@@ -163,24 +166,24 @@ void ApplyFileMods(const std::filesystem::path& mods_dir) {
             if (!it->is_regular_file())
                 continue;
             const auto& file = it->path();
-            const std::wstring fname = LowerW(file.filename().wstring());
-            if (fname.rfind(L"tex1_", 0) == 0)
+            const std::string fname = LowerS(file.filename().string());
+            if (fname.rfind("tex1_", 0) == 0)
                 continue;
-            std::vector<std::wstring> parts;
+            std::vector<std::string> parts;
             for (const auto& part : std::filesystem::relative(file, mod, ec))
-                parts.push_back(LowerW(part.wstring()));
+                parts.push_back(LowerS(part.string()));
             uint32_t entry = 0;
             for (size_t k = 0; k < parts.size() && entry == 0; k++) {
-                std::wstring key;
+                std::string key;
                 for (size_t j = k; j < parts.size(); j++)
-                    key += (j > k ? L"/" : L"") + parts[j];
+                    key += (j > k ? "/" : "") + parts[j];
                 if (auto f = by_path.find(key); f != by_path.end())
                     entry = f->second;
             }
             if (entry == 0)
                 continue;
-            const std::wstring ext = LowerW(file.extension().wstring());
-            if (ext == L".rel" || ext == L".dol") {
+            const std::string ext = LowerS(file.extension().string());
+            if (ext == ".rel" || ext == ".dol") {
                 Log("mod \"%s\": %s es codigo recompilado, no se puede sustituir", mod.filename().string().c_str(),
                     file.filename().string().c_str());
                 continue;

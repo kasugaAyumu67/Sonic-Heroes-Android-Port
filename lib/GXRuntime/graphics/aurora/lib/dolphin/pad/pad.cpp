@@ -6,7 +6,9 @@
 #include <dolphin/si.h>
 #include <SDL3/SDL_mouse.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <sys/stat.h>
 #include <ranges>
 
@@ -290,7 +292,14 @@ constexpr PADCLampRegion ClampRegion{
 bool g_initialized;
 bool g_keyboardBindingsLoaded = false;
 bool g_blockPAD = false;
+// The player's remap (PADSetUserButtonMapping): every controller uses it instead of its default.
+bool g_userMappingSet = false;
+std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_userMapping{};
 bool g_suppressHeldOnRead = false;
+// PADSetStickDeadZones: radial dead zone per stick (left, right) in percent, < 0 = m_deadZones as before;
+// the game's own per-axis minimum, added back to every moved axis.
+int g_stickDeadZone[2] = {-1, -1};
+int g_stickGameMinimum = 0;
 std::array<PADButton, PAD_CHANMAX> g_suppressedButtons{};
 std::array<bool, PAD_CHANMAX> g_suppressLeftTrigger{};
 std::array<bool, PAD_CHANMAX> g_suppressRightTrigger{};
@@ -455,6 +464,39 @@ void PADClearPort(const u32 port) {
   SDL_SetGamepadPlayerIndex(ctrl->m_controller, -1);
 }
 
+static bool controller_active(SDL_Gamepad* g) {
+  for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+    if (b != SDL_GAMEPAD_BUTTON_GUIDE && SDL_GetGamepadButton(g, static_cast<SDL_GamepadButton>(b)))
+      return true;
+  for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+    if (std::abs(static_cast<int>(SDL_GetGamepadAxis(g, static_cast<SDL_GamepadAxis>(a)))) > 16384)
+      return true;
+  return false;
+}
+
+u32 PADListControllers(PADControllerInfo* out, const u32 max) {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  u32 n = 0;
+  for (auto& [id, ctrl] : aurora::input::g_GameControllers) {
+    if (n >= max)
+      break;
+    out[n].id = id;
+    out[n].port = SDL_GetGamepadPlayerIndex(ctrl.m_controller);
+    out[n].active = controller_active(ctrl.m_controller) ? TRUE : FALSE;
+    ++n;
+  }
+  return n;
+}
+
+void PADSetPortForId(const u32 id, const s32 port) {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  for (auto& [other, ctrl] : aurora::input::g_GameControllers)
+    if (other != id && port >= 0 && SDL_GetGamepadPlayerIndex(ctrl.m_controller) == port)
+      SDL_SetGamepadPlayerIndex(ctrl.m_controller, -1);
+  if (auto it = aurora::input::g_GameControllers.find(id); it != aurora::input::g_GameControllers.end())
+    SDL_SetGamepadPlayerIndex(it->second.m_controller, port);
+}
+
 void __PADSetDefaultMapping(aurora::input::GameController* controller) /*  NOLINT(*-reserved-identifier) */
 {
   switch (SDL_GetGamepadType(controller->m_controller)) {
@@ -591,7 +633,37 @@ void __PADLoadMapping(aurora::input::GameController* controller) /*  NOLINT(*-re
 static void EnsureMappingLoaded(aurora::input::GameController* controller) {
   if (!controller->m_mappingLoaded) {
     __PADLoadMapping(controller);
+    if (g_userMappingSet)
+      controller->m_buttonMapping = g_userMapping;
   }
+}
+
+// A mapped native input held: a gamepad button, or a trigger past its activation zone.
+static bool native_pressed(const aurora::input::GameController* controller, const u32 native) {
+  if (native == PAD_NATIVE_TRIGGER_LEFT || native == PAD_NATIVE_TRIGGER_RIGHT) {
+    const bool left = native == PAD_NATIVE_TRIGGER_LEFT;
+    const int zone = std::max<int>(left ? controller->m_deadZones.leftTriggerActivationZone
+                                        : controller->m_deadZones.rightTriggerActivationZone, 8000);
+    return SDL_GetGamepadAxis(controller->m_controller,
+                              left ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > zone;
+  }
+  return native < SDL_GAMEPAD_BUTTON_COUNT &&
+         SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(native));
+}
+
+// Analog value (0..32767) for L or R under the player's remap: the trigger mapped there, else 0.
+static Sint16 user_trigger_analog(const aurora::input::GameController* controller, const PADButton pad) {
+  for (const auto& m : controller->m_buttonMapping) {
+    if (m.padButton != pad)
+      continue;
+    if (m.nativeButton == PAD_NATIVE_TRIGGER_LEFT || m.nativeButton == PAD_NATIVE_TRIGGER_RIGHT)
+      return std::max<Sint16>(0, SDL_GetGamepadAxis(controller->m_controller,
+                                                     m.nativeButton == PAD_NATIVE_TRIGGER_LEFT
+                                                         ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                                         : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+    return 0;
+  }
+  return 0;
 }
 
 static Sint16 _get_axis_value(const aurora::input::GameController* controller, //  NOLINT(*-reserved-identifier)
@@ -658,6 +730,26 @@ static void apply_unblock_suppression(PADStatus& status, const u32 port, const b
 
 static int dominant_axis_value(const int physical, const int virtualValue, const int min, const int max) {
   return std::clamp(std::abs(virtualValue) > std::abs(physical) ? virtualValue : physical, min, max);
+}
+
+// Radial dead zone of `percent` on a stick given as -1..1 (y up): inside it 0, past it the rest of the
+// travel rescaled to the full range; every moved axis starts at the game's own minimum (its PADClamp
+// takes that off again), so the game sees the rescaled value and the two dead zones do not stack.
+static void radial_stick(const float fx, const float fy, const int percent, s8& outX, s8& outY) {
+  const float m = std::sqrt(fx * fx + fy * fy);
+  const float dz = static_cast<float>(std::clamp(percent, 0, 50)) / 100.f;
+  if (m <= dz || m <= 0.f) {
+    outX = outY = 0;
+    return;
+  }
+  const float scale = (std::min(m, 1.f) - dz) / (1.f - dz) / m;  // new length / old
+  const int minimum = std::clamp(g_stickGameMinimum, 0, 100);
+  auto axis = [&](const float f) {
+    const int q = static_cast<int>(std::lround(std::abs(f) * scale * static_cast<float>(127 - minimum)));
+    return static_cast<s8>(q == 0 ? 0 : (f < 0.f ? -(minimum + q) : minimum + q));
+  };
+  outX = axis(fx);
+  outY = axis(fy);
 }
 
 static void merge_virtual_status(PADStatus& status, const PADStatus& virtualStatus) {
@@ -772,14 +864,14 @@ u32 PADRead(PADStatus* status) {
       bool rightTriggerSet = false;
       std::ranges::for_each(controller->m_buttonMapping, [&controller, &i, &status, &leftTriggerSet,
                                                           &rightTriggerSet](const auto& mapping) {
-        if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(mapping.nativeButton))) {
+        if (native_pressed(controller, mapping.nativeButton)) {
           status[i].button |= mapping.padButton;
         }
 
-        if (mapping.padButton == PAD_TRIGGER_L && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
+        if (mapping.padButton == PAD_TRIGGER_L && (mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID || g_userMappingSet)) {
           leftTriggerSet = true;
         }
-        if (mapping.padButton == PAD_TRIGGER_R && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
+        if (mapping.padButton == PAD_TRIGGER_R && (mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID || g_userMappingSet)) {
           rightTriggerSet = true;
         }
       });
@@ -817,7 +909,12 @@ u32 PADRead(PADStatus* status) {
       auto xl = static_cast<Sint16>((xlPos + -xlNeg) / 2);
       // SDL's gamepad y-axis is inverted from GC's
       auto yl = static_cast<Sint16>((-ylPos + ylNeg) / 2);
-      if (controller->m_deadZones.useDeadzones) {
+      if (g_stickDeadZone[0] >= 0) {
+        s8 rx = 0, ry = 0;
+        radial_stick(static_cast<float>(xl) / 32767.f, -static_cast<float>(yl) / 32767.f, g_stickDeadZone[0], rx, ry);
+        xl = rx;
+        yl = ry;
+      } else if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xl) > controller->m_deadZones.stickDeadZone) {
           xl /= 256;
         } else {
@@ -833,8 +930,10 @@ u32 PADRead(PADStatus* status) {
         yl = static_cast<Sint16>(-(yl + 1u) / 256u);
       }
 
-      status[i].stickX = static_cast<int8_t>(xl);
-      status[i].stickY = static_cast<int8_t>(yl);
+      // The keyboard's axes on this port (added above) stay when the pad's stick is centred: the
+      // larger of the two per axis (WASD moved nothing while a controller was connected).
+      status[i].stickX = static_cast<int8_t>(dominant_axis_value(xl, status[i].stickX, -127, 127));
+      status[i].stickY = static_cast<int8_t>(dominant_axis_value(yl, status[i].stickY, -127, 127));
 
       const auto xrPos = _get_axis_value(controller, PAD_AXIS_RIGHT_X_POS);
       const auto xrNeg = _get_axis_value(controller, PAD_AXIS_RIGHT_X_NEG);
@@ -844,7 +943,12 @@ u32 PADRead(PADStatus* status) {
       auto xr = static_cast<Sint16>((xrPos + -xrNeg) / 2);
       // SDL's gamepad y-axis is inverted from GC's
       auto yr = static_cast<Sint16>((-yrPos + yrNeg) / 2);
-      if (controller->m_deadZones.useDeadzones) {
+      if (g_stickDeadZone[1] >= 0) {
+        s8 rx = 0, ry = 0;
+        radial_stick(static_cast<float>(xr) / 32767.f, -static_cast<float>(yr) / 32767.f, g_stickDeadZone[1], rx, ry);
+        xr = rx;
+        yr = ry;
+      } else if (controller->m_deadZones.useDeadzones) {
         if (std::abs(xr) > controller->m_deadZones.substickDeadZone) {
           xr /= 256;
         } else {
@@ -861,11 +965,15 @@ u32 PADRead(PADStatus* status) {
         yr = static_cast<Sint16>(-(yr + 1u) / 256u);
       }
 
-      status[i].substickX = static_cast<int8_t>(xr);
-      status[i].substickY = static_cast<int8_t>(yr);
+      status[i].substickX = static_cast<int8_t>(dominant_axis_value(xr, status[i].substickX, -127, 127));
+      status[i].substickY = static_cast<int8_t>(dominant_axis_value(yr, status[i].substickY, -127, 127));
 
       Sint16 tl = std::max(static_cast<Sint16>(0), _get_axis_value(controller, PAD_AXIS_TRIGGER_L));
       Sint16 tr = std::max(static_cast<Sint16>(0), _get_axis_value(controller, PAD_AXIS_TRIGGER_R));
+      if (g_userMappingSet) {  // a trigger moved to another button no longer drives L / R
+        tl = user_trigger_analog(controller, PAD_TRIGGER_L);
+        tr = user_trigger_analog(controller, PAD_TRIGGER_R);
+      }
 
       if (controller->m_deadZones.emulateTriggers) {
         if (!leftTriggerSet && tl > controller->m_deadZones.leftTriggerActivationZone) {
@@ -1439,6 +1547,22 @@ void PADSerializeMappings() {
   save_keyboard_bindings();
 }
 
+void PADSetStickDeadZones(const s32 leftPercent, const s32 rightPercent, const s32 gameMinimum) {
+  g_stickDeadZone[0] = leftPercent < 0 ? -1 : std::min<s32>(leftPercent, 50);
+  g_stickDeadZone[1] = rightPercent < 0 ? -1 : std::min<s32>(rightPercent, 50);
+  g_stickGameMinimum = gameMinimum;
+}
+
+void PADApplyStickDeadZone(const f32 x, const f32 y, const BOOL right, s8* outX, s8* outY) {
+  const int percent = g_stickDeadZone[right ? 1 : 0];
+  if (percent < 0) {
+    *outX = static_cast<s8>(std::clamp(static_cast<int>(std::lround(x * 127.f)), -127, 127));
+    *outY = static_cast<s8>(std::clamp(static_cast<int>(std::lround(y * 127.f)), -127, 127));
+    return;
+  }
+  radial_stick(x, y, percent, *outX, *outY);
+}
+
 PADDeadZones* PADGetDeadZones(const u32 port) {
   auto* controller = aurora::input::get_controller_for_player(port);
   if (controller == nullptr) {
@@ -1569,6 +1693,64 @@ void PADRestoreDefaultMapping(const u32 port) {
   }
   __PADSetDefaultMapping(controller);
   controller->m_axisMapping = g_defaultAxes;
+}
+
+void PADSetUserButtonMapping(const PADButtonMapping* buttons) {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  g_userMappingSet = buttons != nullptr;
+  if (buttons != nullptr)
+    std::copy(buttons, buttons + PAD_BUTTON_COUNT, g_userMapping.begin());
+  for (auto& controller : aurora::input::g_GameControllers | std::views::values) {
+    if (!controller.m_mappingLoaded)
+      continue;  // EnsureMappingLoaded applies it
+    if (buttons != nullptr)
+      controller.m_buttonMapping = g_userMapping;
+    else
+      __PADSetDefaultMapping(&controller);
+  }
+}
+
+BOOL PADGetUserButtonMapping(PADButtonMapping* out) {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  if (!g_userMappingSet)
+    return FALSE;
+  std::copy(g_userMapping.begin(), g_userMapping.end(), out);
+  return TRUE;
+}
+
+void PADGetDefaultButtonMappingForIndex(const u32 index, PADButtonMapping* out) {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  auto* ctrl = __PADGetControllerForIndex(index);
+  if (ctrl != nullptr) {
+    const auto saved = ctrl->m_buttonMapping;  // the default by its type, the controller's own left as it is
+    __PADSetDefaultMapping(ctrl);
+    std::copy(ctrl->m_buttonMapping.begin(), ctrl->m_buttonMapping.end(), out);
+    ctrl->m_buttonMapping = saved;
+  } else {
+    std::copy(g_defaultButtonsStandard.begin(), g_defaultButtonsStandard.end(), out);
+  }
+  for (u32 i = 0; i < PAD_BUTTON_COUNT; ++i) {  // emulated triggers, as buttons
+    if (out[i].nativeButton == PAD_NATIVE_BUTTON_INVALID && out[i].padButton == PAD_TRIGGER_L)
+      out[i].nativeButton = PAD_NATIVE_TRIGGER_LEFT;
+    if (out[i].nativeButton == PAD_NATIVE_BUTTON_INVALID && out[i].padButton == PAD_TRIGGER_R)
+      out[i].nativeButton = PAD_NATIVE_TRIGGER_RIGHT;
+  }
+}
+
+s32 PADScanNativeInput() {
+  std::lock_guard lock{aurora::input::g_GameControllersMutex};
+  for (const auto& controller : aurora::input::g_GameControllers | std::views::values) {
+    if (controller.m_controller == nullptr)
+      continue;
+    for (int32_t b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+      if (b != SDL_GAMEPAD_BUTTON_GUIDE && SDL_GetGamepadButton(controller.m_controller, static_cast<SDL_GamepadButton>(b)))
+        return b;
+    if (SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384)
+      return static_cast<s32>(PAD_NATIVE_TRIGGER_LEFT);
+    if (SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384)
+      return static_cast<s32>(PAD_NATIVE_TRIGGER_RIGHT);
+  }
+  return -1;
 }
 
 void PADBlockInput(const bool block) {

@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include "platform.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -38,7 +39,8 @@ constexpr uint64_t kOptionsHex[2] = {0x42c9bc618d433e21ull, 0x363f39cfb06b0cb9ul
 
 
 // SH_SETAT="t:key=v,key=v;t:key=v": at t seconds (SH_BURST clock) change those settings
-// (aspect 0/1/2, scale, fs, vsync, hud, hudf, tex, aniso, shine, fps, pillar, btn, nitteam).
+// (aspect 0/1/2, scale, fs, vsync, hud, hudf, tex, aniso, shine, fps, pillar, btn, nitteam, hdfont,
+// bettercam, dzl/dzr dead zones -1|0..50, invx/invy).
 struct SetAt {
     double t;
     std::string changes;
@@ -105,16 +107,28 @@ void ApplySetAt(const std::string& changes) {
             g.menus_4x3 = i != 0;
         else if (k == "btn")
             g.button_style = i;
+        else if (k == "tbhoming")
+            g.nitpick_team_blast_homing = i != 0;
         else if (k == "nitteam")
             g.nitpick_team_select = i != 0;
         else if (k == "ringlod")
             g.nitpick_ring_lod = i != 0;
         else if (k == "fps2p")
             g.two_player_60 = i != 0;
+        else if (k == "dzl")  // dead zones: -1 original, else percent
+            g.deadzone_left = std::min(i, 50);
+        else if (k == "dzr")
+            g.deadzone_right = std::min(i, 50);
+        else if (k == "invx")
+            g.invert_camera_x = i != 0;
+        else if (k == "invy")
+            g.invert_camera_y = i != 0;
         else if (k == "subbg")
             g.subtitle_bg = i;
         else if (k == "subsize")
             g.subtitle_size = i;
+        else if (k == "hdfont")
+            g.hd_font = i != 0;
     }
     Log("SH_SETAT: %s", changes.c_str());
     SettingsApplyRenderer();
@@ -133,14 +147,11 @@ void PcMenuInit() {
 }
 
 void PcMenuFrame() {
-    bool options = false;
-    for (int i = 0; i < 2; i++)
-        if (gxc::g_watch_seen[i] != 0 && gxc::g_hud_frame - gxc::g_watch_seen[i] <= 3)
-            options = true;
+    OptionsHexTitleFrame();
     aurora_pcmenu_set_options_screen(false);  // the PC hexagon is the entry there now
     // PC menu up in a stage: the game's 2D (pause box, HUD) is left out of the frames, so the
     // menu's blurred backdrop is the scene alone. On the Options screen everything is 2D: kept.
-    gxc::g_hide_ui_2d = aurora_pcmenu_hide_game_ui() && gxc::g_stage_active;
+    gxc::g_hide_ui_2d = (aurora_pcmenu_hide_game_ui() && gxc::g_stage_active);
 
     if (g_setat_next < g_setat.size() && aurora_burst_elapsed() >= g_setat[g_setat_next].t)
         ApplySetAt(g_setat[g_setat_next++].changes);  // re-enters PcMenuFrame through SettingsUpdateFrame

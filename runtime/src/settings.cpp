@@ -68,10 +68,23 @@ struct AuroraRecompMenu {
     bool* skip_intro;
     bool* menus_4x3;
     int* hud_layout;       // replaces the hud_wide choice: 4:3 / 16:10 / 16:9
-    int* keyboard_player;  // 1 or 2
     bool* two_player_60;
+    char* controls_pad;
+    char* controls_keys;
+    int* deadzone_left;
+    int* deadzone_right;
+    bool* invert_camera_x;
+    bool* invert_camera_y;
+    bool* main_menu_exit;
+    bool* menu_east_back;
+    bool* hold_b_skip_cutscene;
+    bool* pause_modern;
+    bool* skip_ending_credits;
+    bool* nitpick_team_blast_homing;
+    bool* menu_keep_bgm;
 };
 void aurora_set_recomp_menu(const AuroraRecompMenu* menu);
+void aurora_controls_apply(const char* pad, const char* keys);
 }
 namespace gxruntime::gxcore {
 extern float g_perspective_x_scale;
@@ -99,7 +112,6 @@ namespace sh {
 void PcMenuInit();   // pc_previews.cpp
 void HdTextInit();   // hd_text.cpp
 void HdFontInit();   // hd_font.cpp
-void HdFontPreload();  // hd_font.cpp
 void PcMenuFrame();
 
 Settings g_settings;
@@ -133,7 +145,7 @@ const char kDefaultIni[] =
     "hud_filter = bilinear\n"
     "; texture_filter: smooth (bilineal/trilineal, recomendado a alta resolucion) u original\n"
     "texture_filter = smooth\n"
-    "; anisotropy: filtrado anisotropico 1-16 (con texture_filter = smooth)\n"
+    "; anisotropy: 1 = el de la consola (4x, solo suelo de los niveles), 0 = ninguno, 2-16 = en todo el escenario\n"
     "anisotropy = 8\n"
     "; show_fps: contador de FPS arriba a la izquierda\n"
     "show_fps = true\n"
@@ -168,13 +180,22 @@ const char kDefaultIni[] =
     "voice_volume = 100\n"
     "; language: idioma del juego: en, de, fr, es, it o auto (el de Windows)\n"
     "language = auto\n"
-    "; keyboard_player: jugador que maneja el teclado: 1, o 2 (teclado + mando = dos jugadores; el\n"
-    ";                  mando pasa a ser el jugador 1). Con dos mandos, cada uno es un jugador.\n"
-    "keyboard_player = 1\n"
     "; buttons: iconos de botones: auto (segun el mando), gamecube, xbox o playstation\n"
     "buttons = auto\n"
+    "; controls_pad / controls_keys: botones del mando y teclas cambiados en Opciones PC > Controles\n"
+    ";   (accion=boton|accion=boton...; vacio = los de fabrica)\n"
+    "controls_pad = \n"
+    "controls_keys = \n"
+    "; deadzone_left / deadzone_right: zona muerta del stick izquierdo / derecho (stick C, camara) en %\n"
+    ";   (0 a 50; circular, el resto del recorrido se reescala) u original (como hasta ahora: 24 % por eje)\n"
+    "deadzone_left = original\n"
+    "deadzone_right = original\n"
+    "; invert_camera_x / invert_camera_y: invierte el eje X / Y de la camara (stick derecho o C y sus\n"
+    ";   teclas: primera persona del juego; L/R no cambian)\n"
+    "invert_camera_x = false\n"
+    "invert_camera_y = false\n"
     "; mods: carga la carpeta mods\\ (packs de texturas de Dolphin y archivos del disco)\n"
-    "mods = true\n"
+    "mods = false\n"
     "; nitpicks: detalles del juego original que se pueden pulir (false = como en la consola)\n"
     "; nitpick_team_select: seleccion de equipo con los personajes completos desde el primer frame\n"
     ";   (el juego oculta 2 frames parpados, pestanas y alas de los recien elegidos)\n"
@@ -185,7 +206,19 @@ const char kDefaultIni[] =
     "; two_player_60fps: modo 2 jugadores (pantalla partida) a 60 FPS (el juego: 30)\n"
     "two_player_60fps = true\n"
     "; skip_intro: al arrancar, sin logos: directo a PULSA START\n"
-    "skip_intro = false\n";
+    "skip_intro = false\n"
+    "; menu_east_back: mandos Xbox/PS: B / Circulo = atras en los menus\n"
+    "menu_east_back = false\n"
+    "; pause_modern: en la pausa, A elige y START / Atras la cierran\n"
+    "pause_modern = false\n"
+    "; hold_b_skip: mantener Atras salta las cinematicas de las fases\n"
+    "hold_b_skip = false\n"
+    "; skip_ending_credits: START salta los videos finales y los creditos\n"
+    "skip_ending_credits = false\n"
+    "; nitpick_team_blast_homing: el Homing Attack puede fijar las capsulas de Team Blast\n"
+    "nitpick_team_blast_homing = false\n"
+    "; menu_keep_bgm: musica en Opciones y Archivos de guardado, como en la version de PC\n"
+    "menu_keep_bgm = false\n";
 
 std::string Trim(std::string s) {
     while (!s.empty() && isspace((unsigned char)s.back()))
@@ -199,6 +232,12 @@ std::string Trim(std::string s) {
 bool ParseBool(const std::string& v) { return v == "true" || v == "1" || v == "yes" || v == "on"; }
 
 const char* const kLanguageCodes[] = {"en", "de", "fr", "es", "it"};
+
+// Dead zone: "original" (or anything not a number) = -1, else percent 0..50 ("15" or "15%").
+int ParseDeadZone(const std::string& v) {
+    return !v.empty() && std::isdigit((unsigned char)v[0]) ? std::clamp(std::atoi(v.c_str()), 0, 50) : -1;
+}
+std::string DeadZoneName(int pct) { return pct < 0 ? "original" : std::to_string(pct > 50 ? 50 : pct); }
 
 int SystemLanguage() {
 #ifdef _WIN32
@@ -284,7 +323,7 @@ void SettingsLoad(const std::filesystem::path& path) {
             continue;
         std::string k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
         std::transform(k.begin(), k.end(), k.begin(), ::tolower);
-        if (k != "mods_disabled")  // folder names: kept as written
+        if (k != "mods_disabled" && k != "controls_pad" && k != "controls_keys")  // kept as written
             std::transform(v.begin(), v.end(), v.begin(), [](char ch) { return (char)std::tolower((unsigned char)ch); });
         kv[k] = v;
     }
@@ -328,7 +367,7 @@ void SettingsLoad(const std::filesystem::path& path) {
     if (auto it = kv.find("texture_filter"); it != kv.end())
         s.texture_smooth = it->second != "original";
     if (auto it = kv.find("anisotropy"); it != kv.end())
-        s.anisotropy = (unsigned)std::clamp(std::atoi(it->second.c_str()), 1, 16);
+        s.anisotropy = (unsigned)std::clamp(std::atoi(it->second.c_str()), 0, 16);
     if (auto it = kv.find("hud_smooth"); it != kv.end())  // legacy key
         s.hud_filter = ParseBool(it->second) ? 1 : 0;
     if (auto it = kv.find("hud_filter"); it != kv.end())
@@ -340,8 +379,6 @@ void SettingsLoad(const std::filesystem::path& path) {
     if (auto it = kv.find("hud"); it != kv.end())
         s.hud_layout = it->second == "16:9" ? 2 : it->second == "16:10" ? 1 : 0;
     s.hud_wide = s.hud_layout != 0;
-    if (auto it = kv.find("keyboard_player"); it != kv.end())
-        s.keyboard_player = std::atoi(it->second.c_str()) == 2 ? 2 : 1;
     if (auto it = kv.find("pillarbox_2d"); it != kv.end())
         s.pillarbox_2d = ParseBool(it->second);
     if (auto it = kv.find("menus_4_3"); it != kv.end())
@@ -358,15 +395,33 @@ void SettingsLoad(const std::filesystem::path& path) {
         s.nitpick_ring_lod = ParseBool(it->second);
     if (auto it = kv.find("two_player_60fps"); it != kv.end())
         s.two_player_60 = ParseBool(it->second);
+    if (auto it = kv.find("deadzone_left"); it != kv.end())
+        s.deadzone_left = ParseDeadZone(it->second);
+    if (auto it = kv.find("deadzone_right"); it != kv.end())
+        s.deadzone_right = ParseDeadZone(it->second);
+    if (auto it = kv.find("invert_camera_x"); it != kv.end())
+        s.invert_camera_x = ParseBool(it->second);
+    if (auto it = kv.find("invert_camera_y"); it != kv.end())
+        s.invert_camera_y = ParseBool(it->second);
     if (auto it = kv.find("skip_intro"); it != kv.end())
         s.skip_intro = ParseBool(it->second);
+    s.main_menu_exit = true;  // always on (user 2026-12-13): not an option any more
+    if (auto it = kv.find("menu_east_back"); it != kv.end())
+        s.menu_east_back = ParseBool(it->second);
+    if (auto it = kv.find("hold_b_skip"); it != kv.end())
+        s.hold_b_skip_cutscene = ParseBool(it->second);
+    if (auto it = kv.find("pause_modern"); it != kv.end())
+        s.pause_modern = ParseBool(it->second);
+    if (auto it = kv.find("skip_ending_credits"); it != kv.end())
+        s.skip_ending_credits = ParseBool(it->second);
+    if (auto it = kv.find("nitpick_team_blast_homing"); it != kv.end())
+        s.nitpick_team_blast_homing = ParseBool(it->second);
+    if (auto it = kv.find("menu_keep_bgm"); it != kv.end())
+        s.menu_keep_bgm = ParseBool(it->second);
     if (auto it = kv.find("pad_led"); it != kv.end())
         s.pad_led = ParseBool(it->second);
     if (auto it = kv.find("clear_cache_on_exit"); it != kv.end())
         s.clear_cache_on_exit = ParseBool(it->second);
-    // Read only, never written back: players' ini files don't get it (custom/ is off in releases).
-    if (auto it = kv.find("use_custom_folder"); it != kv.end())
-        s.use_custom_folder = ParseBool(it->second);
     if (auto it = kv.find("directinput"); it != kv.end())
         s.directinput = it->second;
 #ifdef _WIN32
@@ -389,6 +444,10 @@ void SettingsLoad(const std::filesystem::path& path) {
         s.mods = ParseBool(it->second);
     if (auto it = kv.find("mods_disabled"); it != kv.end())
         s.mods_disabled = it->second;
+    if (auto it = kv.find("controls_pad"); it != kv.end())
+        std::snprintf(s.controls_pad, sizeof s.controls_pad, "%s", it->second.c_str());
+    if (auto it = kv.find("controls_keys"); it != kv.end())
+        std::snprintf(s.controls_keys, sizeof s.controls_keys, "%s", it->second.c_str());
     s.language = SystemLanguage();
     if (auto it = kv.find("buttons"); it != kv.end()) {
         const char* const styles[] = {"auto", "gamecube", "xbox", "playstation"};
@@ -445,7 +504,6 @@ void SettingsSave() {
         {"update_check", s.update_check ? "true" : "false"},
         {"directinput", s.directinput},
         {"hud", std::array<const char*, 3>{"4:3", "16:10", "16:9"}[std::clamp(s.hud_layout, 0, 2)]},
-        {"keyboard_player", std::to_string(CoopIniKeyboardPlayer())},
         {"model_shine", s.model_shine ? "true" : "false"},
         {"hud_filter", s.hud_filter == 0 ? "original" : s.hud_filter == 2 ? "scale2x" : "bilinear"},
         {"texture_filter", s.texture_smooth ? "smooth" : "original"},
@@ -461,10 +519,22 @@ void SettingsSave() {
         {"buttons", std::array<const char*, 4>{"auto", "gamecube", "xbox", "playstation"}[std::clamp(s.button_style, 0, 3)]},
         {"mods", s.mods ? "true" : "false"},
         {"mods_disabled", s.mods_disabled},
+        {"controls_pad", s.controls_pad},
+        {"controls_keys", s.controls_keys},
         {"nitpick_team_select", s.nitpick_team_select ? "true" : "false"},
         {"nitpick_ring_lod", s.nitpick_ring_lod ? "true" : "false"},
         {"two_player_60fps", s.two_player_60 ? "true" : "false"},
+        {"deadzone_left", DeadZoneName(s.deadzone_left)},
+        {"deadzone_right", DeadZoneName(s.deadzone_right)},
+        {"invert_camera_x", s.invert_camera_x ? "true" : "false"},
+        {"invert_camera_y", s.invert_camera_y ? "true" : "false"},
         {"skip_intro", s.skip_intro ? "true" : "false"},
+        {"menu_east_back", s.menu_east_back ? "true" : "false"},
+        {"hold_b_skip", s.hold_b_skip_cutscene ? "true" : "false"},
+        {"pause_modern", s.pause_modern ? "true" : "false"},
+        {"skip_ending_credits", s.skip_ending_credits ? "true" : "false"},
+        {"nitpick_team_blast_homing", s.nitpick_team_blast_homing ? "true" : "false"},
+        {"menu_keep_bgm", s.menu_keep_bgm ? "true" : "false"},
         {"pad_led", s.pad_led ? "true" : "false"},
     };
     std::vector<std::string> lines;
@@ -472,9 +542,16 @@ void SettingsSave() {
     {
         std::ifstream in(g_settings_path);
         std::string line;
+        bool retired = false;  // keyboard_player (now coop.cpp: the last device used): its line and comment go
         while (std::getline(in, line)) {
             if (!line.empty() && line.back() == '\r')
                 line.pop_back();
+            if (line.rfind("; keyboard_player:", 0) == 0 || (retired && line.rfind(";     ", 0) == 0) ||
+                line.rfind("keyboard_player", 0) == 0) {
+                retired = true;
+                continue;
+            }
+            retired = false;
             const size_t eq = line.find('=');
             if (eq != std::string::npos && line[0] != ';') {
                 std::string k = Trim(line.substr(0, eq));
@@ -515,6 +592,7 @@ void ApplyFrameRate(bool reask) {
     if (hz != applied || (reask && hz > 60)) {
         applied = hz;
         dol_aurora_set_frame_rate(hz);
+        PerfTargetHz(hz);
     }
 }
 
@@ -541,15 +619,11 @@ void SettingsApplyRenderer() {
     gxruntime::gxcore::g_texgen_normal_source = g_settings.model_shine;
     ApplyHudMode();
     ApplyRingLod();
+    ApplyTeamBlastHoming();
     ButtonIconsUpdate();
     gxruntime::gxcore::g_texture_smooth = g_settings.texture_smooth;
     gxruntime::gxcore::g_movie_pillarbox = g_settings.pillarbox_2d;
-    static int applied_hd_font = -1;
-    if (applied_hd_font != -1 && applied_hd_font != (int)g_settings.hd_font)
-        ++gxruntime::gxcore::g_texture_replace_generation;  // text atlases decoded again
-    applied_hd_font = (int)g_settings.hd_font;
-    if (g_settings.hd_font)
-        HdFontPreload();  // reference letters off the render thread
+    // "Fuente HD": switched (with its cache flush and preparation) by MenuWordsFrame, game thread.
     gxruntime::gxcore::g_ui_filter = g_settings.hud_filter;
     gxruntime::gxcore::g_subtitle_bg = g_settings.subtitle_bg;
     gxruntime::gxcore::g_subtitle_scale = float(std::clamp(g_settings.subtitle_size, 50, 100)) / 100.f;
@@ -573,8 +647,14 @@ void SettingsApplyRenderer() {
                 &g_settings.nitpick_team_select, &g_settings.subtitle_bg, &g_settings.subtitle_size,
                 &g_settings.nitpick_ring_lod, &g_settings.frame_rate, &g_settings.pad_led,
                 &g_settings.skip_intro, &g_settings.menus_4x3, &g_settings.hud_layout,
-                &g_settings.keyboard_player, &g_settings.two_player_60};
+                &g_settings.two_player_60, g_settings.controls_pad,
+                g_settings.controls_keys, &g_settings.deadzone_left,
+                &g_settings.deadzone_right, &g_settings.invert_camera_x, &g_settings.invert_camera_y,
+                &g_settings.main_menu_exit, &g_settings.menu_east_back,
+                &g_settings.hold_b_skip_cutscene, &g_settings.pause_modern, &g_settings.skip_ending_credits,
+                &g_settings.nitpick_team_blast_homing, &g_settings.menu_keep_bgm};
         aurora_set_recomp_menu(&menu);
+        aurora_controls_apply(g_settings.controls_pad, g_settings.controls_keys);  // Controles remap
         aurora_set_logo_counter(&gxruntime::gxcore::g_logo_draw_count);
         PcMenuInit();
         HdTextInit();

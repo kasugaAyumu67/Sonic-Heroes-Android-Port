@@ -38,19 +38,19 @@ bool IgnoreCustom() {
     return ignore;
 }
 
-// custom/ (art over the pak) is a developer tool: a custom/ left by an older build hid the updated
-// pak art after updates. The release exe ignores it unless the ini says use_custom_folder = true.
+// custom/ (art over the pak) is a developer tool. The release exe never reads it, whatever the
+// ini says: a custom/ left by an older build hid the updated pak art after updates.
 bool UseCustom() {
     if (IgnoreCustom())
         return false;
-    static bool logged = false;
-    if (!g_settings.use_custom_folder && !logged) {
-        logged = true;
+    static const bool logged = [] {
         std::error_code ec;
         if (std::filesystem::is_directory(CustomDir(), ec))
-            Log("custom: carpeta ignorada (obsoleta en la release; use_custom_folder = true en el ini para usarla)");
-    }
-    return g_settings.use_custom_folder;
+            Log("custom: carpeta ignorada");
+        return true;
+    }();
+    (void)logged;
+    return false;
 }
 
 #ifndef SH_VERSION
@@ -146,10 +146,12 @@ void EnsureGdiplus() {
 // files (format in pak.cpp, built by tools/make_pak.py).
 PakFiles ReadPak(const char* file) {
         PakFiles files;
-        std::ifstream in(plat::ResourceDir() / file, std::ios::binary);
+        std::ifstream in(plat::ResourceDir() / file, std::ios::binary | std::ios::ate);
         if (!in)
             return files;
-        std::vector<uint8_t> all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> all(size_t(in.tellg()));
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(all.data()), std::streamsize(all.size()));
         if (!ParsePak(all, files))
             Log("%s: formato no valido o dañado", file);
         Log("%s: %zu archivos", file, files.size());
@@ -249,24 +251,19 @@ bool LoadFileRgba(const std::filesystem::path& path, std::vector<uint8_t>& rgba,
 #endif
 }
 
-void CustomSave(const std::string& name, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
-    if (w == 0 || h == 0 || rgba.size() < size_t(w) * h * 4 || IgnoreCustom())
-        return;
-    const auto path = CacheDir() / name;  // generated: cache\, never custom\ (the player's)
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (std::filesystem::exists(path, ec))
-        return;
+// RGBA8 to a PNG file (Linux SDL, Windows GDI+).
+bool SavePngFile(const std::filesystem::path& path, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || rgba.size() < size_t(w) * h * 4)
+        return false;
 #ifndef _WIN32
-    if (SavePng(path, rgba, w, h))
-        Log("cache: %s generado (copialo a custom\\ para editarlo)", name.c_str());
+    return SavePng(path, rgba, w, h);
 #else
     EnsureGdiplus();
     Gdiplus::Bitmap bmp((INT)w, (INT)h, PixelFormat32bppARGB);
     Gdiplus::BitmapData bd;
     Gdiplus::Rect all(0, 0, (INT)w, (INT)h);
     if (bmp.LockBits(&all, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok)
-        return;
+        return false;
     for (uint32_t y = 0; y < h; y++) {
         uint8_t* row = (uint8_t*)bd.Scan0 + y * bd.Stride;
         for (uint32_t x = 0; x < w; x++) {
@@ -279,22 +276,68 @@ void CustomSave(const std::string& name, const std::vector<uint8_t>& rgba, uint3
     }
     bmp.UnlockBits(&bd);
     static const CLSID kPng = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
-    if (bmp.Save(path.c_str(), &kPng, nullptr) == Gdiplus::Ok)
-        Log("cache: %s generado (copialo a custom\\ para editarlo)", name.c_str());
+    return bmp.Save(path.c_str(), &kPng, nullptr) == Gdiplus::Ok;
 #endif
 }
 
-bool PakLoad(const std::string& name, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
-    const auto it = Pak().find(name);
-    return it != Pak().end() && DecodePng(it->second, rgba, w, h);
+void CustomSave(const std::string& name, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || rgba.size() < size_t(w) * h * 4 || IgnoreCustom())
+        return;
+    const auto path = CacheDir() / name;  // generated: cache\, never custom\ (the player's)
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (std::filesystem::exists(path, ec))
+        return;
+    if (SavePngFile(path, rgba, w, h))
+        Log("cache: %s generado (copialo a custom\\ para editarlo)", name.c_str());
 }
 
+namespace {
+
+// HD menu words of one language: HDMenus_<lang>.pak next to the exe, apart from SonicHeroes.pak so the
+// game reads at startup only the small pak, and of these only the language it shows, one layer at a
+// time when the game loads that texture. "menu_words/<lang>/..." -> that language's pak (nullptr: not
+// a menu word, or no such pak: then SonicHeroes.pak, which held them before).
+PakReader* MenuWordsPak(const std::string& name) {
+    static const char* const kLangs[2] = {"en", "es"};  // the languages shipped (menu_words.cpp kLangDir)
+    static PakReader paks[2];
+    static bool ok[2];
+    static std::once_flag once[2];
+    if (name.compare(0, 11, "menu_words/") != 0 || name.size() < 14 || name[13] != '/')
+        return nullptr;
+    for (int i = 0; i < 2; i++) {
+        if (name.compare(11, 2, kLangs[i]) != 0)
+            continue;
+        std::call_once(once[i], [i] {
+            const std::string file = std::string("HDMenus_") + kLangs[i] + ".pak";
+            ok[i] = paks[i].Open(plat::ResourceDir() / file);
+            if (ok[i])
+                Log("%s: %zu archivos (se leen al usarlos)", file.c_str(), paks[i].Count());
+        });
+        return ok[i] ? &paks[i] : nullptr;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
 bool PakFile(const std::string& name, std::vector<uint8_t>& bytes) {
+    if (PakReader* mw = MenuWordsPak(name))
+        return mw->Read(name, bytes);
     const auto it = Pak().find(name);
     if (it == Pak().end())
         return false;
     bytes = it->second;
     return true;
+}
+
+bool PakLoad(const std::string& name, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+    if (PakReader* mw = MenuWordsPak(name)) {
+        std::vector<uint8_t> png;
+        return mw->Read(name, png) && DecodePng(png, rgba, w, h);
+    }
+    const auto it = Pak().find(name);
+    return it != Pak().end() && DecodePng(it->second, rgba, w, h);
 }
 
 bool LauncherPakFile(const std::string& name, std::vector<uint8_t>& bytes) {
@@ -304,6 +347,30 @@ bool LauncherPakFile(const std::string& name, std::vector<uint8_t>& bytes) {
         return false;
     bytes = it->second;
     return true;
+}
+
+// Generated data of any kind in cache\ (e.g. hd_font.cpp's learned letters).
+bool CacheRead(const std::string& name, std::vector<uint8_t>& bytes) {
+    if (IgnoreCustom())
+        return false;
+    std::ifstream f(CacheDir() / name, std::ios::binary);
+    if (!f)
+        return false;
+    bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return !bytes.empty();
+}
+
+void CacheWrite(const std::string& name, const std::vector<uint8_t>& bytes) {
+    if (IgnoreCustom())
+        return;
+    const auto path = CacheDir() / name, tmp = CacheDir() / (name + ".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())))
+            return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);  // whole file or none
 }
 
 // Generated file the game keeps adding to (not a player edit): rewritten each time.

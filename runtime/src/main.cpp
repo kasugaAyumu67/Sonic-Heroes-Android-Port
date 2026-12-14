@@ -8,7 +8,9 @@
 #include <unordered_map>
 #include <chrono>
 #include <cwchar>
+#include <cctype>
 #include <cstdlib>
+#include "bytes.h"
 #include "runtime.h"
 
 #include "ppc_config.h"
@@ -19,6 +21,11 @@ extern "C" {
 }
 
 #include "platform.h"
+
+#ifdef __ANDROID__
+#include <jni.h>
+#include "disc_export.hpp"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -48,9 +55,14 @@ extern "C" {
 extern "C" void dol_aurora_render_status(unsigned long long* beat, int* phase);  // aurora_gx_thread.cpp
 extern "C" unsigned long dol_aurora_render_tid();
 extern "C" unsigned long dol_aurora_game_tid();
+extern "C" unsigned long dol_aurora_present_tid();
 extern "C" unsigned long aurora_render_worker_tid();
+#ifdef __ANDROID__
+extern "C" void aurora_set_log_level(int level);  // AuroraLogLevel: 1 = LOG_INFO
+#endif
 
 namespace sh {
+uint32_t g_guest_scratch = 0;  // runtime.h
 // Game-thread beat (debug tools, each game frame): the render watchdog cannot see a game thread stuck
 // in a loop, since the render thread keeps beating while it waits for frames.
 std::atomic<unsigned long long> g_game_beat{0};
@@ -70,7 +82,6 @@ namespace {
 FILE* g_log = nullptr;
 std::mutex g_log_mutex;
 
-uint32_t Be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
 std::filesystem::path ExeDir() { return plat::ExeDir(); }
 
@@ -120,6 +131,7 @@ bool LoadDol(const std::vector<uint8_t>& dol) {
     return true;
 }
 
+
 bool SetupBoot(const std::filesystem::path& game) {
     std::vector<uint8_t> boot, bi2;
     const std::vector<uint8_t>& fst = DvdFst();
@@ -134,10 +146,12 @@ bool SetupBoot(const std::filesystem::path& game) {
     const uint32_t fst_size = (uint32_t)fst.size();
     const uint32_t fst_addr = (0x81800000u - fst_size) & ~31u;
     const uint32_t bi2_addr = (fst_addr - (uint32_t)bi2.size()) & ~31u;
+    g_guest_scratch = (bi2_addr - kGuestScratchSize) & ~31u;  // below bi2, out of the arena
+    std::memset(GuestPtr(g_guest_scratch, kGuestScratchSize), 0, kGuestScratchSize);
     std::memcpy(GuestPtr(fst_addr, fst_size), fst.data(), fst_size);
     std::memcpy(GuestPtr(bi2_addr, (uint32_t)bi2.size()), bi2.data(), bi2.size());
     Write32(0x80000030u, 0);         // arena low: from the DOL
-    Write32(0x80000034u, bi2_addr);  // arena high
+    Write32(0x80000034u, g_guest_scratch);  // arena high (the runtime's scratch above it)
     Write32(0x80000038u, fst_addr);
     Write32(0x8000003Cu, Be32(&boot[0x42C]));
     Write32(0x800000CCu, 0);  // NTSC
@@ -156,16 +170,18 @@ bool ResolveGuest(void*, u32 address, u32 size, DolGuestAddressSpace space, DolG
         phys = address & 0x3FFFFFFFu;
     else
         phys = address & 0x3FFFFFFFu;
-    if (phys >= kMem1Size)
+    if (phys >= kGuestRamSize)
         return false;
     *data = g_base + 0x80000000u + phys;
-    *available = kMem1Size - phys;
+    *available = kGuestRamSize - phys;
     (void)size;
     return true;
 }
 
 // Call stack of the current thread into the log (abort / terminate: no exception record).
-#ifndef _WIN32
+#if defined(__ANDROID__)
+void LogStack() {}  // bionic's backtrace() needs API 33; the minimum here is 29
+#elif !defined(_WIN32)
 void LogStack() {
     void* frames[48];
     const int n = backtrace(frames, 48);
@@ -292,9 +308,34 @@ void LogThreadStack(unsigned long tid, const char* tag = "render", bool ours_onl
 #endif
 
 #ifdef _WIN32
-// SH_PROF="start:secs[:game]": sampling profiler. From start (s after launch) for secs, every ms
-// the render (or game) thread is suspended and its stack walked; prof.txt gets the hottest
-// functions, self (top frame) and inclusive (anywhere in the first 24 frames).
+#ifdef SH_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
+// Walks a suspended thread's stack with the unwind tables; faulting reads end the walk.
+// Notas: docs/notas_codigo.md#main-stack-sampler
+static void SampleStack(CONTEXT ctx, DWORD64* pcs, int max) {
+    __try {
+        for (int n = 0; n < max && ctx.Rip != 0; ++n) {
+            pcs[n] = ctx.Rip;
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+            if (fe == nullptr) {  // leaf: return address on top of the stack
+                ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+                ctx.Rsp += 8;
+            } else {
+                void* hd = nullptr;
+                DWORD64 ef = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fe, &ctx, &hd, &ef, nullptr);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// SH_PROF="start:secs[:game|worker|present]": sampling profiler. From start (s after launch) for secs,
+// every ms the render (or game, render worker, present) thread is suspended and its stack walked;
+// prof.txt gets the hottest functions, self (top frame) and inclusive (anywhere in the first 24 frames).
 void StartSampler() {
     const char* env = std::getenv("SH_PROF");
     if (env == nullptr)
@@ -305,9 +346,13 @@ void StartSampler() {
         return;
     const bool game = std::strcmp(which, "game") == 0;
     const bool worker = std::strcmp(which, "worker") == 0;
-    std::thread([start, secs, game, worker] {
+    const bool present = std::strcmp(which, "present") == 0;
+    std::thread([start, secs, game, worker, present] {
         std::this_thread::sleep_for(std::chrono::milliseconds(int(start * 1000)));
-        const unsigned long tid = game ? dol_aurora_game_tid() : worker ? aurora_render_worker_tid() : dol_aurora_render_tid();
+        const unsigned long tid = game      ? dol_aurora_game_tid()
+                                  : worker  ? aurora_render_worker_tid()
+                                  : present ? dol_aurora_present_tid()
+                                            : dol_aurora_render_tid();
         HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
         if (th == nullptr)
             return;
@@ -324,23 +369,8 @@ void StartSampler() {
             if (SuspendThread(th) != (DWORD)-1) {
                 CONTEXT ctx{};
                 ctx.ContextFlags = CONTEXT_FULL;
-                if (GetThreadContext(th, &ctx)) {
-                    // Unwind with the OS tables (no dbghelp, no allocation): StackWalk64 while the
-                    // thread was suspended inside the heap or dbghelp could deadlock the sampler.
-                    for (int n = 0; n < 24 && ctx.Rip != 0; ++n) {
-                        pcs[n] = ctx.Rip;
-                        DWORD64 base = 0;
-                        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
-                        if (fe == nullptr) {  // leaf: return address on top of the stack
-                            ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
-                            ctx.Rsp += 8;
-                        } else {
-                            void* hd = nullptr;
-                            DWORD64 ef = 0;
-                            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fe, &ctx, &hd, &ef, nullptr);
-                        }
-                    }
-                }
+                if (GetThreadContext(th, &ctx))
+                    SampleStack(ctx, pcs.data(), 24);
                 ResumeThread(th);
                 samples.push_back(pcs);
             }
@@ -364,7 +394,12 @@ void StartSampler() {
             }
             return names.emplace(fn, nm).first->second;
         };
-        std::unordered_map<std::string, unsigned> self, incl, lines;
+        std::unordered_map<std::string, unsigned> self, incl, lines, under_self, under_child;
+        // SH_PROF_UNDER=<part of a function name>: also what the samples inside that function spend
+        // (their top frame) and its direct callees.
+        const char* under_env = std::getenv("SH_PROF_UNDER");
+        const std::string under = under_env != nullptr ? under_env : "";
+        unsigned under_n = 0;
         for (const auto& s : samples) {
             if (s[0] != 0) {
                 IMAGEHLP_LINE64 ln{};
@@ -375,6 +410,18 @@ void StartSampler() {
                     char key[300];
                     std::snprintf(key, sizeof key, "%s:%lu", f ? f + 1 : ln.FileName, ln.LineNumber);
                     ++lines[key];
+                }
+            }
+            if (!under.empty()) {
+                for (int i = 0; i < 24 && s[i] != 0; ++i) {
+                    DWORD64 fn = 0;
+                    if (name_of(s[i], fn).find(under) == std::string::npos)
+                        continue;
+                    ++under_n;
+                    DWORD64 f0 = 0;
+                    ++under_self[name_of(s[0], f0)];
+                    ++under_child[i > 0 ? name_of(s[i - 1], f0) : std::string("(propio)")];
+                    break;
                 }
             }
             std::vector<std::string> seen;
@@ -404,6 +451,12 @@ void StartSampler() {
         dump("propio", self);
         dump("inclusivo", incl);
         dump("lineas (propio)", lines);
+        if (!under.empty()) {
+            std::fprintf(out, "== bajo %s: %u muestras (%.2f%%)\n", under.c_str(), under_n,
+                         samples.empty() ? 0.0 : 100.0 * under_n / samples.size());
+            dump("bajo: propio", under_self);
+            dump("bajo: hijos directos", under_child);
+        }
         std::fclose(out);
     }).detach();
 }
@@ -485,10 +538,10 @@ void StartHangWatchdog() {
 void LogGuestStack() {
     uint32_t sp = g_ctx.r[1];
     for (int i = 0; i < 16; ++i) {
-        if (sp < 0x80000000u || sp >= 0x81800000u || (sp & 3u) != 0u)
+        if (!IsGuestRam(sp) || (sp & 3u) != 0u)
             break;
         const uint32_t next = Read32(sp);
-        if (next <= sp || next >= 0x81800000u)
+        if (next <= sp || next >= kGuestRamEnd)
             break;
         Log("  guest #%d %s", i, SymbolName(Read32(next + 4u)));
         sp = next;
@@ -582,7 +635,14 @@ static int RunGameImpl();
 static std::filesystem::path g_start_dir;  // working folder at launch (relative --disc paths)
 extern "C" void (*gx_aurora_log_sink)(const char* line);  // aurora_backend.cpp
 
+#ifdef __ANDROID__
+#define ANDROID_TRACE(m) ::sh::plat::AndroidTrace(m)
+#else
+#define ANDROID_TRACE(m) ((void)0)
+#endif
+
 static int RunGame() {
+    ANDROID_TRACE("run: RunGame");
     {
         std::error_code ec;
         g_start_dir = std::filesystem::current_path(ec);
@@ -602,9 +662,20 @@ static int RunGame() {
 }
 
 extern "C" int aurora_main(int argc, char** argv) {
+#ifdef __ANDROID__
+    ::sh::plat::AndroidTrace("aurora_main entered");
+#endif
     plat::SetArgs(argc, argv);
     return RunGame();
 }
+
+#ifdef __ANDROID__
+// SDLActivity looks up SDL_main in libmain.so. Aurora's lib/main.cpp would define it, but nothing
+// references that object, so the linker drops it; define it here, exported, instead.
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) {
+    return aurora_main(argc, argv);
+}
+#endif
 
 // clear_cache_on_exit: the caches are still open while the game exits, so a hidden helper deletes
 // them a moment after this process is gone.
@@ -665,12 +736,8 @@ static void LinuxWindowIdentity(AuroraBackendConfig& cfg) {
 }
 #endif
 
-// --precompile (started hidden by the launcher after installing): opens the renderer only, lets
-// the pipeline thread compile the bundled seed list (initial_pipeline_cache.db) into the GPU
-// shader cache, prints "done total" progress lines on stdout and exits. The first real launch
-// then loads the compiled shaders instead of building them while the menus wait.
-// RecompLauncher: pad mappings and the shader caches go in the game's folder too (cache/shaders),
-// with everything else the game writes (plat::ExeDir). Otherwise aurora's own places.
+// --precompile: compile the bundled pipeline list and exit. RecompLauncher: caches in the game folder.
+// Notas: docs/notas_codigo.md#main-precompile-and-launcher-paths
 static void LauncherPaths(AuroraBackendConfig& cfg) {
     static std::string user, cache;
     const std::filesystem::path data = plat::LauncherGameDir();
@@ -752,7 +819,101 @@ static int RunPrecompile() {
     return 0;
 }
 
+#ifdef __ANDROID__
+// Android has no installer window. The player copies the disc image (ISO, RVZ, WIA, CISO, GCZ, WBFS)
+// into the app's files folder; it is exported to game/ on the first launch and later launches skip this.
+// Export progress (0-100) and the last error, read by the import screen through JNI.
+static std::atomic<int> g_export_percent{0};
+static std::string g_export_error;
+
+// Converts the disc image in dir into game (returns false with a message in *error, never exits).
+bool AndroidExportDisc(const std::filesystem::path& dir, const std::filesystem::path& game, std::string* error) {
+    static const char* const kExts[] = {".iso", ".rvz", ".wia", ".ciso", ".gcz", ".gcm", ".wbfs"};
+    std::error_code ec;
+    std::filesystem::path image;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec))
+            continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        for (const char* e : kExts)
+            if (image.empty() && ext == e)
+                image = entry.path();
+    }
+    if (image.empty()) {
+        *error = "No hay imagen del disco en " + dir.string() + " (ISO, RVZ, WIA, CISO o GCZ).";
+        return false;
+    }
+    ::heroes::DiscInfo info;
+    if (!::heroes::ReadDiscInfo(image, &info, error))
+        return false;
+    if (info.game_id != "G9SE8P") {
+        *error = image.string() + " es " + info.game_id + ", no Sonic Heroes NTSC-U (G9SE8P).";
+        return false;
+    }
+    Log("disc: %s (%s), exporting to %s", image.string().c_str(), info.game_id.c_str(), game.string().c_str());
+    std::filesystem::path staging = game;
+    staging += ".partial";
+    std::filesystem::remove_all(staging, ec);
+    g_export_percent = 0;
+    const bool ok = ::heroes::ExportDisc(
+        image, staging, "G9SE8P",
+        [](uint32_t done, uint32_t total, const std::string& path) {
+            g_export_percent = total ? (int)((uint64_t)done * 100 / total) : 0;
+            if (done % 100 == 0 || done == total)
+                Log("export %u/%u %s", done, total, path.c_str());
+            return true;
+        },
+        error);
+    if (!ok) {
+        std::filesystem::remove_all(staging, ec);
+        *error = "Export failed: " + *error;
+        return false;
+    }
+    std::filesystem::remove_all(game, ec);
+    std::filesystem::rename(staging, game, ec);
+    if (ec) {
+        *error = "Can't install the export in " + game.string() + ": " + ec.message();
+        return false;
+    }
+    g_export_percent = 100;
+    return true;
+}
+
+void AndroidImportDisc(const std::filesystem::path& dir, const std::filesystem::path& game) {
+    std::string error;
+    if (!AndroidExportDisc(dir, game, &error))
+        Fatal("%s", error.c_str());
+}
+
+// JNI, called by ImportActivity so the export runs under a progress bar before the game starts.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExport(JNIEnv* env, jclass, jstring jdir) {
+    const char* utf = env->GetStringUTFChars(jdir, nullptr);
+    const std::filesystem::path dir = utf ? std::filesystem::path(utf) : std::filesystem::path();
+    if (utf)
+        env->ReleaseStringUTFChars(jdir, utf);
+    g_export_error.clear();
+    return AndroidExportDisc(dir, dir / "game", &g_export_error) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExportPercent(JNIEnv*, jclass) {
+    return g_export_percent.load();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_heroesrecomp_sonicheroes_ImportActivity_nativeExportError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_export_error.c_str());
+}
+#endif
+
 static int RunGameImpl() {
+#ifdef __ANDROID__
+    ANDROID_TRACE("run: RunGameImpl");
+    plat::StageAndroidAssets();
+    ANDROID_TRACE("run: assets done");
+#endif
     const auto exe_dir = ExeDir();
     const std::vector<std::string>& args = plat::Args();
     if (std::find(args.begin() + (args.empty() ? 0 : 1), args.end(), "--precompile") != args.end()) {
@@ -767,9 +928,21 @@ static int RunGameImpl() {
 #ifdef _WIN32
     StartSampler();
 #endif
+#ifdef SH_PGO_GEN
+    // Instrumented build (SH_PGO_GEN): SH_PGO_DUMP=secs writes the profile then (LLVM_PROFILE_FILE);
+    // test runs end by being killed, before the runtime would write it at exit.
+    if (const char* e = std::getenv("SH_PGO_DUMP")) {
+        const double secs = std::atof(e);
+        std::thread([secs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(int(secs * 1000)));
+            __llvm_profile_write_file();
+        }).detach();
+    }
+#endif
 
     std::filesystem::path game = exe_dir / "game";
     bool show_launcher = false;  // --launcher: preview the launcher art
+    bool update_preview = false;  // --update-preview: the update window alone
     // --disc <image>: the player's disc image. Not installed yet: the setup window opens with it
     // and exports it at once, then the game starts. Installed: ignored (game/ is already there).
     std::filesystem::path disc;
@@ -777,6 +950,8 @@ static int RunGameImpl() {
         const std::string& a = args[i];
         if (a == "--launcher" || a == "--LAUNCHER")
             show_launcher = true;
+        else if (a == "--update-preview")
+            update_preview = true;
         else if (a == "--disc" && i + 1 < args.size()) {
             disc = plat::PathFromUtf8(args[++i]);  // RecompLauncher Easy Setup: {input:game}
             if (disc.is_relative() && !g_start_dir.empty())
@@ -788,14 +963,31 @@ static int RunGameImpl() {
         } else
             game = plat::PathFromUtf8(a);
     }
+    ANDROID_TRACE("run: settings");
     SettingsLoad(exe_dir / "SonicHeroes.ini");
+    ANDROID_TRACE("run: settings loaded");
+#ifndef __ANDROID__
+    if (update_preview) {
+        UpdatePreview();
+        return 0;
+    }
+#endif
     if (UpdateCheck(exe_dir))  // updating: this process closes, the update starts the new one
         return 0;
+#ifdef __ANDROID__
+    // Android has no installer window: the disc image in the app folder is exported to game/ on the first launch.
+    if (!std::filesystem::exists(game / "sys" / "main.dol"))
+        AndroidImportDisc(exe_dir, game);
+    ANDROID_TRACE("run: disc ready");  // exits with a message when there is no usable disc
+    (void)show_launcher;
+    (void)disc;
+#else
     if (show_launcher || !std::filesystem::exists(game / "sys" / "main.dol")) {
         if (!RunInstaller(game, show_launcher ? std::filesystem::path() : disc) &&
             !std::filesystem::exists(game / "sys" / "main.dol"))
             return 0;
     }
+#endif
 
     std::vector<uint8_t> dol;
     if (!ReadFileBytes(game / "sys" / "main.dol", &dol))
@@ -806,17 +998,20 @@ static int RunGameImpl() {
     if (!MemoryInit())
         Fatal("Can't reserve guest memory");
     MachineInit();
+    ANDROID_TRACE("run: machine ok");
     FuncTableInit();
     CoopInit();
     ThreadsInit();
     if (!LoadDol(dol))
         Fatal("main.dol is malformed");
+    ANDROID_TRACE("run: load dol ok");
     if (!DvdPrepare(game, exe_dir / "mods", g_settings.mods))
         Fatal("Can't read game/sys/fst.bin");
     if (!SetupBoot(game))
         Fatal("game/sys is incomplete");
     if (!DvdInit(game))
         Fatal("Can't map the disc file system");
+    ANDROID_TRACE("run: dvd ok");
 
     // clear_cache_on_exit (ini): the shader / pipeline caches in %APPDATA%\Sonic Heroes are deleted
     // when the game closes, and at start too (in case it was killed), so every run is a first run.
@@ -854,12 +1049,21 @@ static int RunGameImpl() {
     cfg.graphics_logging = plat::HasEnv("SH_GFX_LOG");
 #ifndef _WIN32
     LinuxWindowIdentity(cfg);
-    EnsureLinuxShortcuts();  // the entries point at the game
+    EnsureLinuxShortcuts();
 #endif
     char arg0[] = "SonicHeroes";
     char* argv[] = {arg0, nullptr};
+    PerfDropsInit();  // before the renderer: the GPU timestamps are a device feature
+#ifdef __ANDROID__
+    // Renderer setup lines (GPU name, surface format, errors) go to android-stdio.log at info level.
+    aurora_set_log_level(1);  // LOG_INFO
+    ANDROID_TRACE("run: renderer init");
+#endif
     if (!dol_aurora_initialize(1, argv, &cfg))
         Fatal("Can't initialize the renderer (WebGPU)");
+#ifdef __ANDROID__
+    ANDROID_TRACE("run: renderer ok");
+#endif
     {
         static const char* const kNames[] = {"auto", "d3d11", "d3d12", "metal", "vulkan", "opengl", "opengles", "webgpu", "null"};
         const int b = aurora_get_backend();

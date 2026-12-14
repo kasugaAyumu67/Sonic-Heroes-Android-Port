@@ -270,6 +270,14 @@ void end_frame(EndFrameCallback callback);
 uint32_t current_frame() noexcept;
 Viewport current_viewport() noexcept;
 bool frame_slot_free() noexcept;
+// Intervals between presents to the screen (submit thread) since the last take, for interp.log:
+// count, mean, deviation, max, and how many were longer than long_ms.
+void take_screen_stats(double long_ms, uint64_t* n, uint64_t* longer, double* mean, double* dev, double* max) noexcept;
+// SH_PTRACE=1 (diagnostics): per present, the time of each step from its tick to the screen (ptrace.log).
+bool ptrace_on() noexcept;
+void ptrace_mark(uint64_t frameId, int step) noexcept;
+extern thread_local int64_t g_ptraceShowNs;  // present thread: tick of the present being drawn
+extern thread_local int g_ptraceKind;
 ClipRect current_scissor() noexcept;
 // Frame interpolation (presents that re-draw the previous present's geometry).
 struct GeometryMark {
@@ -279,10 +287,14 @@ GeometryMark geometry_mark();
 void keep_geometry(const GeometryMark& mark);
 void render_pass(const wgpu::RenderPassEncoder& pass, uint32_t idx);
 void after_submit() noexcept;
+// El present que codifica ahora el worker va al hilo de envío (SH_SUBMIT_THREAD, render_worker).
+bool submit_async() noexcept;
 // SH_GPU_TIME=1 (medición): tiempo de GPU por present en el log.
 void gpu_time_begin(const wgpu::CommandEncoder& enc);
-void gpu_time_end(const wgpu::CommandEncoder& enc);
-void gpu_time_after_submit();
+int gpu_time_end(const wgpu::CommandEncoder& enc);  // slot for gpu_time_after_submit
+void gpu_time_after_submit(int slot);
+double gpu_time_last_ms();
+const wgpu::PassTimestampWrites* gpu_time_pass_writes();  // each render pass (no Tracy)  // last GPU frame time read back, -1 when not measured
 void gpu_synchronize();
 void after_present() noexcept;
 float calculate_fps() noexcept;

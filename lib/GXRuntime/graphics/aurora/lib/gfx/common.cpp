@@ -23,7 +23,13 @@
 
 #include <algorithm>
 #include <atomic>
+
+// Drop profiler (perf_bajones.log, SH_PERF_DROPS): GPU time of every present without SH_GPU_TIME.
+extern "C" {
+bool aurora_gpu_time_force = false;
+}
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -60,8 +66,11 @@ static std::string pass_label(std::string_view kind) {
 
 constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize + StorageBufferSize +
                                        (UseTextureBuffer ? TextureUploadSize : 0);
-constexpr size_t FrameSlotCount = 3;  // 3: one always free for a game frame while interpolation queues an in-between one
-constexpr size_t StagingBufferCount = FrameSlotCount + 2;  // 5 x 76 MB, as with 2 frame slots
+// 4: without interpolation a frame still waits until at most one is in use (as with 3). With it, an
+// in-between present still leaves one free for the game frame, and up to three can be in flight
+// (SH_INTERP_DEPTH, frame_slot_free).
+constexpr size_t FrameSlotCount = 4;
+constexpr size_t StagingBufferCount = 5;  // 5 x 76 MB, as with 2 and 3 frame slots
 
 struct StagingHighWater {
   uint32_t verts = 0;
@@ -342,6 +351,17 @@ static void wait_for_gpu_progress(std::chrono::nanoseconds sleepDuration) {
   std::this_thread::sleep_for(sleepDuration);
 }
 
+// Same, but wakes as soon as a slot of `pool` is released (or a staging buffer is mapped) instead of
+// sleeping it out: on Windows a 100 us sleep lasts ~1 ms, the GPU then waited for the next frame.
+// The timeout stays the old sleep (events are still pumped while the worker is idle).
+static void wait_for_slot_progress(render_worker::FrameSlotPool& pool, size_t freeCount,
+                                   std::chrono::nanoseconds timeout) {
+  if (render_worker::is_idle()) {
+    enqueue_process_events();
+  }
+  pool.wait_free(freeCount, timeout);
+}
+
 static void pace_frame_start() {
   ZoneScopedN("Frame start pacing");
   if (g_frameSlots.free_count() == FrameSlotCount) {
@@ -389,6 +409,7 @@ static void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false
           if (releaseSlotOnCompletion) {
             g_stagingSlots.release(slot);
           }
+          g_stagingSlots.notify();  // wait_for_staging_buffer
           return;
         }
         ASSERT(status == wgpu::MapAsyncStatus::Success, "Buffer mapping failed: {} {}", magic_enum::enum_name(status),
@@ -397,6 +418,7 @@ static void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false
         if (releaseSlotOnCompletion) {
           g_stagingSlots.release(slot);
         }
+        g_stagingSlots.notify();  // wait_for_staging_buffer
       });
 }
 
@@ -470,6 +492,47 @@ static FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t i
 // Largest command list seen in a sealed pass: new EFB passes reserve this
 // up front so busy frames (thousands of draws) don't regrow and copy.
 static size_t g_passCommandPeak = 2048;
+
+// Command lists of finished frames, kept for the next ones. Each present made its passes' lists
+// anew (the EFB ones reserved at the peak: thousands of commands, hundreds of KB) and the render
+// worker freed them again once encoded.
+static std::mutex g_cmdPoolMutex;
+static std::vector<CommandList> g_cmdPool;
+constexpr size_t CmdPoolMax = 32;
+
+// A list with room for at least `want` commands if there is one (the smallest such), else the
+// largest kept one grown to it, else a new one.
+static CommandList take_command_list(size_t want) {
+  CommandList l;
+  {
+    std::lock_guard lock{g_cmdPoolMutex};
+    if (!g_cmdPool.empty()) {
+      size_t pick = 0;
+      for (size_t i = 1; i < g_cmdPool.size(); ++i) {
+        const size_t ci = g_cmdPool[i].capacity(), cp = g_cmdPool[pick].capacity();
+        const bool fits = ci >= want, pfits = cp >= want;
+        if (fits != pfits ? fits : (fits ? ci < cp : ci > cp))
+          pick = i;
+      }
+      l = std::move(g_cmdPool[pick]);
+      if (pick + 1 != g_cmdPool.size())
+        g_cmdPool[pick] = std::move(g_cmdPool.back());
+      g_cmdPool.pop_back();
+    }
+  }
+  l.reserve(want);
+  return l;
+}
+
+static void recycle_command_lists(RenderPassList& passes) {
+  std::lock_guard lock{g_cmdPoolMutex};
+  for (auto& pass : passes) {
+    if (pass.commands.capacity() == 0 || g_cmdPool.size() >= CmdPoolMax)
+      continue;
+    pass.commands.clear();
+    g_cmdPool.push_back(std::move(pass.commands));
+  }
+}
 
 static void seal_pass(FramePacket& frame, uint32_t passIndex) {
   if (passIndex >= frame.renderPasses.size()) {
@@ -619,7 +682,7 @@ void begin_color_pass(const ColorPassDescriptor& desc) {
       .hasStencil = desc.hasStencil,
       .observable = desc.observable,
   };
-  pass.commands.reserve(128);
+  pass.commands = take_command_list(128);
   frame.renderPasses.emplace_back(std::move(pass));
   g_currentRenderPass = static_cast<uint32_t>(frame.renderPasses.size() - 1);
 
@@ -763,7 +826,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
   };
-  newPass.commands.reserve(g_passCommandPeak);
+  newPass.commands = take_command_list(g_passCommandPeak);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_currentRenderPass;
 
@@ -1274,7 +1337,7 @@ static bool wait_for_staging_buffer(size_t slot) {
     if (mappingState == BufferMapState::Unmapped) {
       return false;
     }
-    wait_for_gpu_progress(std::chrono::milliseconds{1});
+    wait_for_slot_progress(g_stagingSlots, SIZE_MAX, std::chrono::milliseconds{1});
   }
 }
 
@@ -1288,7 +1351,7 @@ static size_t acquire_frame_slot() {
   const auto waitStart = PresentClock::now();
   while (true) {
     if (!g_deepFrameQueue && g_frameSlots.free_count() < FrameSlotCount - 1) {
-      wait_for_gpu_progress(std::chrono::microseconds{100});
+      wait_for_slot_progress(g_frameSlots, FrameSlotCount - 1, std::chrono::microseconds{100});
       continue;
     }
     if (const auto slot = g_frameSlots.try_acquire()) {
@@ -1297,7 +1360,7 @@ static size_t acquire_frame_slot() {
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
       return *slot;
     }
-    wait_for_gpu_progress(std::chrono::microseconds{100});
+    wait_for_slot_progress(g_frameSlots, 1, std::chrono::microseconds{100});
   }
 }
 
@@ -1311,7 +1374,7 @@ static std::optional<size_t> acquire_mapped_staging_buffer() {
       g_stagingSlots.release(*slot);
       return std::nullopt;
     }
-    wait_for_gpu_progress(std::chrono::microseconds{100});
+    wait_for_slot_progress(g_stagingSlots, 1, std::chrono::microseconds{100});
   }
 }
 
@@ -1364,7 +1427,7 @@ bool begin_frame() {
 
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
-  pass.commands.reserve(g_passCommandPeak);
+  pass.commands = take_command_list(g_passCommandPeak);
   pass.label = pass_label("EFB");
   set_efb_targets(pass);
   pass.clearColorValue = gx::g_gxState.clearColor;
@@ -1427,6 +1490,7 @@ void end_frame(EndFrameCallback callback) {
 
   const size_t frameSlot = g_recordingFrameSlot;
   const uint64_t frameId = frame.frameId;
+  ptrace_mark(frameId, 1);
   g_currentRenderPass = UINT32_MAX;
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
@@ -1459,6 +1523,7 @@ void end_frame(EndFrameCallback callback) {
     if (encoder && !packet.geomCopies.empty())
       encode_geom_copies(encoder, packet.geomCopies, stagingSlot);
     const auto stats = packet.stats;
+    recycle_command_lists(packet.renderPasses);
     packet = {};
     if (g_encStatsOn && ++g_enc.presents == 2000) {
       const double n = static_cast<double>(g_enc.presents);
@@ -1482,7 +1547,9 @@ void end_frame(EndFrameCallback callback) {
     }
     g_frameSlots.release(frameSlot);
     expire_cached_bind_groups();
-    map_staging_buffer(stagingSlot, true);
+    // Después del Submit que lo usa: con el hilo de envío, detrás de él en la misma cola.
+    render_worker::post_submit(render_worker::g_curFrameId, [stagingSlot] { map_staging_buffer(stagingSlot, true); },
+                               submit_async());
     process_events();
   });
 }
@@ -1494,8 +1561,16 @@ Viewport current_viewport() noexcept { return g_cachedViewport; }
 // Frame interpolation: an in-between present only while a frame slot and a staging buffer stay free
 // for the next game frame's present (taking the last one made it wait on the GPU, the game's fences
 // came late and it missed a retrace: a hitch about once a second at 240 Hz).
+// SH_INTERP_DEPTH (1 por defecto): dos presents intermedios en cola como mucho (el hilo render prepara uno
+// mientras el worker y el hilo de envío llevan los dos anteriores); 0 = uno, como con 3 slots; 2 = uno u
+// otro según la paridad del present (verificación). Los presents de los frames de juego no cambian.
 bool frame_slot_free() noexcept {
-  return g_frameSlots.free_count() >= 2 && g_stagingSlots.free_count() >= 2;
+  static const int s_depth = [] {
+    const char* v = std::getenv("SH_INTERP_DEPTH");
+    return v != nullptr ? std::atoi(v) : 1;
+  }();
+  const bool two = s_depth == 1 || (s_depth == 2 && (g_frameIndex & 1u) != 0);
+  return g_frameSlots.free_count() >= (two ? 2u : 3u) && g_stagingSlots.free_count() >= 2;
 }
 ClipRect current_scissor() noexcept { return g_cachedScissor; }
 
@@ -1745,6 +1820,10 @@ static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& pa
   }
 }
 
+bool submit_async() noexcept {
+  return render_worker::submit_async(render_worker::g_curFrameId) && !webgpu::gpu_prof::enabled();
+}
+
 void after_submit() noexcept {
   depth_peek::after_submit();
   efb_readback::after_submit();
@@ -1754,9 +1833,14 @@ void after_submit() noexcept {
 // frame y al acabar el blit de present), media cada 2000 presents en el log. Solo en el render worker.
 namespace {
 constexpr uint32_t GpuTimeSlots = 8;
+// Per slot: the start of the frame's first render pass and the end of up to 63 passes (timestamps
+// written by the passes themselves: encoder-level ones are not ordered with the passes' work and read
+// about 0 ms on Vulkan). GPU time = last pass end - first pass start.
+constexpr uint32_t GpuTimeQueries = 64;
 struct GpuTimeSlot {
   wgpu::Buffer readback;
   std::atomic<int> state{0};  // 0 libre, 1 grabando, 2 en vuelo, 3 mapeado, 4 fallo
+  uint32_t count = 0;
 };
 struct GpuTime {
   bool init = false, on = false;
@@ -1765,15 +1849,20 @@ struct GpuTime {
   std::array<GpuTimeSlot, GpuTimeSlots> slots;
   uint32_t rec = 0, emit = 0;
   bool active = false;
+  uint32_t passes = 0;
+  std::array<wgpu::PassTimestampWrites, 4> writes{};
   double sumMs = 0.0, maxMs = 0.0;
   uint64_t n = 0;
   std::chrono::steady_clock::time_point t0{};
 };
 GpuTime* g_gpuTime = nullptr;
+std::atomic<float> g_gpuLastMs{-1.f};  // last frame measured (read back a few presents later)
 }  // namespace
 
-void gpu_time_begin(const wgpu::CommandEncoder& enc) {
-  static const bool want = std::getenv("SH_GPU_TIME") != nullptr;
+double gpu_time_last_ms() { return g_gpuLastMs.load(std::memory_order_relaxed); }
+
+void gpu_time_begin(const wgpu::CommandEncoder&) {
+  static const bool want = std::getenv("SH_GPU_TIME") != nullptr || aurora_gpu_time_force;
   if (!want)
     return;
   if (g_gpuTime == nullptr) {
@@ -1785,12 +1874,13 @@ void gpu_time_begin(const wgpu::CommandEncoder& enc) {
       Log.warn("SH_GPU_TIME: sin TimestampQuery");
       return;
     }
-    const wgpu::QuerySetDescriptor qd{.type = wgpu::QueryType::Timestamp, .count = GpuTimeSlots * 2};
+    const wgpu::QuerySetDescriptor qd{.type = wgpu::QueryType::Timestamp, .count = GpuTimeSlots * GpuTimeQueries};
     g.qs = g_device.CreateQuerySet(&qd);
     const wgpu::BufferDescriptor rd{.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc,
-                                    .size = GpuTimeSlots * 256};
+                                    .size = GpuTimeSlots * GpuTimeQueries * 8};
     g.resolve = g_device.CreateBuffer(&rd);
-    const wgpu::BufferDescriptor bd{.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, .size = 16};
+    const wgpu::BufferDescriptor bd{.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+                                    .size = GpuTimeQueries * 8};
     for (auto& s : g.slots)
       s.readback = g_device.CreateBuffer(&bd);
     g.t0 = std::chrono::steady_clock::now();
@@ -1801,42 +1891,84 @@ void gpu_time_begin(const wgpu::CommandEncoder& enc) {
     return;
   g.slots[g.rec].state.store(1, std::memory_order_release);
   g.active = true;
-  enc.WriteTimestamp(g.qs, g.rec * 2);
+  g.passes = 0;
 }
 
-void gpu_time_end(const wgpu::CommandEncoder& enc) {
+// Every render pass of the frame (webgpu::gpu_prof::pass_writes without Tracy).
+const wgpu::PassTimestampWrites* gpu_time_pass_writes() {
   if (g_gpuTime == nullptr || !g_gpuTime->active)
-    return;
+    return nullptr;
   auto& g = *g_gpuTime;
-  enc.WriteTimestamp(g.qs, g.rec * 2 + 1);
-  enc.ResolveQuerySet(g.qs, g.rec * 2, 2, g.resolve, g.rec * 256);
-  enc.CopyBufferToBuffer(g.resolve, g.rec * 256, g.slots[g.rec].readback, 0, 16);
+  if (g.passes + 1 >= GpuTimeQueries)
+    return nullptr;
+  const uint32_t base = g.rec * GpuTimeQueries;
+  auto& w = g.writes[g.passes % g.writes.size()];
+  w = wgpu::PassTimestampWrites{
+      .querySet = g.qs,
+      .beginningOfPassWriteIndex = g.passes == 0 ? base : wgpu::kQuerySetIndexUndefined,
+      .endOfPassWriteIndex = base + 1 + g.passes,
+  };
+  ++g.passes;
+  return &w;
 }
 
-void gpu_time_after_submit() {
+// Worker, at the end of the frame's encoding: the slot to map once its command buffer is submitted
+// (-1: none). The worker begins the next frame before the submit thread submits this one, so the slot
+// is closed here, not at the submit.
+int gpu_time_end(const wgpu::CommandEncoder& enc) {
+  if (g_gpuTime == nullptr || !g_gpuTime->active)
+    return -1;
+  auto& g = *g_gpuTime;
+  auto& s = g.slots[g.rec];
+  g.active = false;
+  if (g.passes == 0) {  // nothing timed: the slot stays free
+    s.state.store(0, std::memory_order_release);
+    return -1;
+  }
+  s.count = 1 + g.passes;
+  const uint64_t off = uint64_t(g.rec) * GpuTimeQueries * 8;
+  enc.ResolveQuerySet(g.qs, g.rec * GpuTimeQueries, s.count, g.resolve, off);
+  enc.CopyBufferToBuffer(g.resolve, off, s.readback, 0, uint64_t(s.count) * 8);
+  s.state.store(5, std::memory_order_release);  // waiting for its submit
+  const int slot = int(g.rec);
+  g.rec = (g.rec + 1) % GpuTimeSlots;
+  return slot;
+}
+
+// Submit thread, after the Submit of the frame whose gpu_time_end returned `slot`.
+void gpu_time_after_submit(int slot) {
   if (g_gpuTime == nullptr || !g_gpuTime->on)
     return;
   auto& g = *g_gpuTime;
-  if (g.active) {
-    g.active = false;
-    auto& s = g.slots[g.rec];
+  if (slot >= 0 && slot < int(GpuTimeSlots)) {
+    auto& s = g.slots[size_t(slot)];
     s.state.store(2, std::memory_order_release);
-    s.readback.MapAsync(wgpu::MapMode::Read, 0, 16, wgpu::CallbackMode::AllowSpontaneous,
+    s.readback.MapAsync(wgpu::MapMode::Read, 0, uint64_t(s.count) * 8, wgpu::CallbackMode::AllowSpontaneous,
                         [&s](wgpu::MapAsyncStatus st, wgpu::StringView) {
                           s.state.store(st == wgpu::MapAsyncStatus::Success ? 3 : 4, std::memory_order_release);
                         });
-    g.rec = (g.rec + 1) % GpuTimeSlots;
   }
+  // The read-backs complete only when Dawn's events are processed (AllowSpontaneous alone left every
+  // slot in flight after the first few frames: the GPU time froze at its menu value).
+  if (g.slots[g.emit].state.load(std::memory_order_acquire) == 2)
+    process_events();
   while (true) {
     auto& s = g.slots[g.emit];
     const int st = s.state.load(std::memory_order_acquire);
     if (st == 3) {
-      const auto* ts = static_cast<const uint64_t*>(s.readback.GetConstMappedRange(0, 16));
-      if (ts != nullptr && ts[1] > ts[0]) {
-        const double ms = double(ts[1] - ts[0]) * 1e-6;
-        g.sumMs += ms;
-        g.maxMs = std::max(g.maxMs, ms);
-        ++g.n;
+      const auto* ts = static_cast<const uint64_t*>(s.readback.GetConstMappedRange(0, uint64_t(s.count) * 8));
+      if (ts != nullptr && ts[0] != 0) {
+        uint64_t end = 0;
+        for (uint32_t i = 1; i < s.count; ++i)  // unwritten (pass not begun) = 0; a second at most
+          if (ts[i] > ts[0] && ts[i] - ts[0] < UINT64_C(1'000'000'000))
+            end = std::max(end, ts[i]);
+        if (end != 0) {
+          const double ms = double(end - ts[0]) * 1e-6;
+          g.sumMs += ms;
+          g.maxMs = std::max(g.maxMs, ms);
+          ++g.n;
+          g_gpuLastMs.store(static_cast<float>(ms), std::memory_order_relaxed);
+        }
       }
       s.readback.Unmap();
     } else if (st != 4) {
@@ -1845,11 +1977,13 @@ void gpu_time_after_submit() {
     s.state.store(0, std::memory_order_release);
     g.emit = (g.emit + 1) % GpuTimeSlots;
   }
+  static const bool s_log = std::getenv("SH_GPU_TIME") != nullptr;  // not for the drop profiler alone
   if (g.n >= 2000) {
     const auto now = std::chrono::steady_clock::now();
     const double wall = std::chrono::duration<double, std::milli>(now - g.t0).count();
-    Log.info("gpu time/present: {:.3f} ms (max {:.3f}), {} presents in {:.0f} ms, busy {:.1f} %", g.sumMs / g.n,
-             g.maxMs, g.n, wall, 100.0 * g.sumMs / wall);
+    if (s_log)
+      Log.info("gpu time/present: {:.3f} ms (max {:.3f}), {} presents in {:.0f} ms, busy {:.1f} %", g.sumMs / g.n,
+               g.maxMs, g.n, wall, 100.0 * g.sumMs / wall);
     g.sumMs = g.maxMs = 0.0;
     g.n = 0;
     g.t0 = now;
@@ -1859,11 +1993,95 @@ void gpu_time_after_submit() {
 
 void gpu_synchronize() { render_worker::synchronize(); }
 
+namespace {
+std::mutex g_scrMutex;
+uint32_t g_scrBins[256] = {};  // 0.25 ms bins
+double g_scrSum = 0, g_scrSq = 0, g_scrMax = 0;
+uint64_t g_scrN = 0;
+} // namespace
+
+namespace {
+constexpr int kPtSteps = 9;
+struct PtRec {
+  uint64_t id = 0;
+  int kind = 0;
+  int64_t t[kPtSteps] = {};
+};
+PtRec g_pt[256];
+std::mutex g_ptMutex;
+FILE* g_ptFile = nullptr;
+} // namespace
+thread_local int64_t g_ptraceShowNs = 0;
+thread_local int g_ptraceKind = 0;
+
+bool ptrace_on() noexcept {
+  static const bool on = std::getenv("SH_PTRACE") != nullptr;
+  return on;
+}
+
+// Steps: 0 tick, 1 end_frame (present thread), 2 worker end-frame job, 3 after drain_submit, 4 after
+// GetCurrentTexture, 5 posted to the submit thread, 6 submit job start, 7 after Submit, 8 after Present.
+void ptrace_mark(uint64_t frameId, int step) noexcept {
+  if (!ptrace_on())
+    return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  std::lock_guard lock{g_ptMutex};
+  PtRec& r = g_pt[frameId & 255u];
+  if (r.id != frameId) {
+    r = {};
+    r.id = frameId;
+  }
+  r.t[step] = now;
+  if (step == 1) {
+    r.t[0] = g_ptraceShowNs;
+    r.kind = g_ptraceKind;
+  }
+  if (step == kPtSteps - 1) {
+    if (g_ptFile == nullptr)
+      g_ptFile = std::fopen("ptrace.log", "w");
+    if (g_ptFile != nullptr) {
+      std::fprintf(g_ptFile, "%llu %d %.3f", static_cast<unsigned long long>(frameId), r.kind, r.t[0] * 1e-6);
+      for (int i = 1; i < kPtSteps; ++i)
+        std::fprintf(g_ptFile, " %.3f", r.t[i] != 0 && r.t[0] != 0 ? (r.t[i] - r.t[0]) * 1e-6 : -1.0);
+      std::fputc('\n', g_ptFile);
+    }
+  }
+}
+
+void take_screen_stats(double long_ms, uint64_t* n, uint64_t* longer, double* mean, double* dev, double* max) noexcept {
+  std::lock_guard lock{g_scrMutex};
+  *n = g_scrN;
+  *longer = 0;
+  *mean = *dev = *max = 0;
+  if (g_scrN != 0) {
+    *mean = g_scrSum / static_cast<double>(g_scrN);
+    *dev = std::sqrt(std::max(0.0, g_scrSq / static_cast<double>(g_scrN) - *mean * *mean));
+    *max = g_scrMax;
+    for (int i = 0; i < 256; ++i)
+      if ((i + 1) * 0.25 > long_ms)
+        *longer += g_scrBins[i];
+  }
+  std::fill(std::begin(g_scrBins), std::end(g_scrBins), 0u);
+  g_scrSum = g_scrSq = g_scrMax = 0;
+  g_scrN = 0;
+}
+
 void after_present() noexcept {
   const auto now = PresentClock::now();
   const int64_t nowNs = timestamp_ns(now);
   const int64_t previousPresentNs = g_lastPresentNs.exchange(nowNs, std::memory_order_acq_rel);
   if (previousPresentNs != 0) {
+    const double iv = static_cast<double>(nowNs - previousPresentNs) * 1e-6;
+    if (iv < 100.0) {
+      std::lock_guard lock{g_scrMutex};
+      g_scrSum += iv;
+      g_scrSq += iv * iv;
+      g_scrMax = std::max(g_scrMax, iv);
+      ++g_scrN;
+      ++g_scrBins[std::min(255, static_cast<int>(iv * 4.0))];
+    }
     update_ema(g_presentPeriodNs, nowNs - previousPresentNs);
     const double presentPeriodMs =
         static_cast<double>(g_presentPeriodNs.load(std::memory_order_acquire)) / 1'000'000.0;
@@ -2123,17 +2341,34 @@ Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) 
 
 BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
   const auto id = xxh3_hash(descriptor);
-  std::lock_guard lock{g_bindGroupCacheMutex};
-  const auto it = g_cachedBindGroups.find(id);
-  if (it == g_cachedBindGroups.end()) {
-    auto bg = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(g_device.Get(), &descriptor));
-    g_cachedBindGroups.emplace(id, CachedBindGroup{
-                                       .bindGroup = std::move(bg),
-                                       .lastUsedFrame = g_frameIndex,
-                                   });
-  } else {
-    it->second.lastUsedFrame = g_frameIndex;
+  // Ids already marked used this frame (per thread): most draws bind the group of the draw before,
+  // and an entry marked this frame can't expire before the frame ends (32-frame retention);
+  // clear_caches bumps the generation.
+  struct Marked {
+    BindGroupRef id;
+    uint32_t frame;
+    uint32_t gen;
+  };
+  thread_local std::array<Marked, 64> t_marked{};
+  Marked& marked = t_marked[id & 63u];
+  const uint32_t frame = g_frameIndex;
+  const uint32_t gen = g_bindGroupGeneration.load(std::memory_order_acquire);
+  if (marked.id == id && marked.frame == frame && marked.gen == gen)
+    return id;
+  {
+    std::lock_guard lock{g_bindGroupCacheMutex};
+    const auto it = g_cachedBindGroups.find(id);
+    if (it == g_cachedBindGroups.end()) {
+      auto bg = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(g_device.Get(), &descriptor));
+      g_cachedBindGroups.emplace(id, CachedBindGroup{
+                                         .bindGroup = std::move(bg),
+                                         .lastUsedFrame = frame,
+                                     });
+    } else {
+      it->second.lastUsedFrame = frame;
+    }
   }
+  marked = {id, frame, gen};
   return id;
 }
 

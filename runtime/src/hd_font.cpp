@@ -1,13 +1,5 @@
-// HD font: the game's text atlases redrawn at 4x with Nunito (SIL OFL, fonts/Nunito.ttf in
-// SonicHeroes.pak).
-//
-// Menus, dialogs and hints draw their letters into a 512x512 C8 atlas: one letter per 24x24 cell,
-// left-aligned, white. Which letter each cell holds is not known here, so each cell is recognised
-// against reference letters drawn with Arial (a close match to the game's font, from Windows; on
-// Linux the metric-compatible Liberation Sans, SIL OFL, in SonicHeroes.pak): the shapes that could
-// be confused (l / I / |) look alike in Nunito too. The recognised letter is then
-// drawn with Nunito into the cell of the 4x atlas, centred where the game's letter was, on the same
-// baseline and cap height. Cells that are not recognised keep the smoothed original.
+// HD font: text atlas cells recognised against reference letters and redrawn at 4x with Nunito.
+// Notas: docs/notas_codigo.md#hd_font
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -16,9 +8,6 @@
 #else
 #include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_surface.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -33,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -46,12 +36,18 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bytes.h"
+#include "platform.h"
 #include "runtime.h"
+
+#include <xxhash.h>
 
 namespace gxruntime::gxcore {  // gxcore.hpp (not on the runtime's include path)
 using HdFontAtlasFn = bool (*)(const std::uint8_t* lo, std::uint32_t width, std::uint32_t height,
                                std::uint8_t* hd4x);
 extern HdFontAtlasFn g_hd_font_atlas;
+using HdFontCellsFn = const std::uint64_t* (*)(std::uint32_t* count);
+extern HdFontCellsFn g_hd_font_cells;
 std::vector<std::uint8_t> upscale_ui_4x(const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height);
 }  // namespace gxruntime::gxcore
 
@@ -62,6 +58,25 @@ using namespace Gdiplus;
 #endif
 
 constexpr int kCell = 24, kScale = 4, kHd = kCell * kScale, kAtlas = 512;
+constexpr int kGrid = (kAtlas + kCell - 1) / kCell;  // 22: 21 cells + a partial one
+// Signature of each cell of the last HD atlas drawn (gxcore uploads only the changed ones).
+std::array<uint64_t, kGrid * kGrid> g_cellSig{};
+bool g_cellSigFresh = false;
+uint64_t SigMix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    return h * 0xBF58476D1CE4E5B9ull;
+}
+uint64_t SigBlock(const uint8_t* lo, uint32_t w, uint32_t h, int x0, int y0, int x1, int y1, uint64_t seed) {
+    x0 = std::max(0, x0), y0 = std::max(0, y0), x1 = std::min(int(w), x1), y1 = std::min(int(h), y1);
+    uint64_t s = seed;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            uint32_t p;
+            std::memcpy(&p, &lo[(size_t(y) * w + x) * 4], 4);
+            s = SigMix(s, p);
+        }
+    return s | 1u;
+}
 constexpr int kFw = 12, kFh = 16;            // recognition feature size
 constexpr int kCapTop = 4, kBaseline = 20;   // game letters: cap top row, first row under the baseline
 constexpr float kAccept = 0.20f;             // max recognition distance
@@ -108,8 +123,12 @@ std::unique_ptr<FontFamily> g_nunito;
 #endif
 float g_capH = 1.f, g_base = 0.f;  // Nunito 'H' at em 100: cap height, baseline
 std::mutex g_mutex;
-std::unordered_map<uint64_t, int> g_class;                    // cell mask hash -> letter (or -1)
 std::unordered_map<uint64_t, std::vector<uint8_t>> g_drawn;   // (letter, ink span) -> 96x96 alpha
+// Letters recognised in the game's text atlases: cell shape (24x24 mask bits) -> letter (or -1) and
+// ink span. Kept in cache\hd_font_letters.bin, so the next session recognises and draws them ahead
+// (Preload) and the first texts on screen do not wait for it.
+std::unordered_map<std::string, std::array<int, 3>> g_known;
+size_t g_known_saved = 0;  // g_known.size() last written
 
 // Ink mask (alpha > threshold) -> bounding box and a kFw x kFh feature (area average).
 bool Feature(const uint8_t* m, int w, int h, float* f, int& x0, int& y0, int& x1, int& y1) {
@@ -331,11 +350,8 @@ bool TtLoad(TtFont& f) {
     return !f.bytes.empty() && stbtt_InitFont(&f.info, f.bytes.data(), stbtt_GetFontOffsetForIndex(f.bytes.data(), 0)) != 0;
 }
 
-// Liberation Sans as Arial vertically (font units, both 2048 per em): Arial's capitals and digits
-// are 1466 tall, Liberation's 1409; Arial's ascenders (b d l ...) end at that same 1466, Liberation's
-// at 1484. Without this I and l, which Arial draws the same height (the game's l / I cells look
-// alike too), differ by a pixel and the game's I came out as l ("lnicio"); Liberation's t, shorter
-// against the cap height than Arial's 1409, came out as f or not at all.
+// Liberation Sans scaled to Arial's vertical metrics (I / l / t recognition).
+// Notas: docs/notas_codigo.md#hd_font-liberation-as-arial
 float ArialY(float y, int cp, float yMax) {
     const bool upper = (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) ||
                        cp == 0x152 || cp == 0x20AC;
@@ -542,11 +558,6 @@ int Classify(const uint8_t* mask, int& x0, int& x1) {
     int y0, y1;
     if (!Feature(mask, kCell, kCell, f, x0, y0, x1, y1))
         return -1;
-    uint64_t h = 1469598103934665603ull;
-    for (int i = 0; i < kCell * kCell; ++i)
-        h = (h ^ mask[i]) * 1099511628211ull;
-    if (auto it = g_class.find(h); it != g_class.end())
-        return it->second;
     // A solid block (cursor / box) is not a letter.
     int ink = 0;
     for (int y = y0; y <= y1; ++y)
@@ -593,7 +604,6 @@ int Classify(const uint8_t* mask, int& x0, int& x1) {
                      code < 0 ? " (original)" : "", y0, y1, x0, x1);
         std::fflush(s_log);
     }
-    g_class.emplace(h, code);
     return code;
 }
 
@@ -1031,8 +1041,18 @@ void UpscaleBlock(const uint8_t* lo, uint32_t w, uint32_t h, int x0, int y0, int
                     &up[((size_t(y0 - ey0) * kScale + y) * uw + size_t(x0 - ex0) * kScale) * 4], size_t(bw) * kScale * 4);
 }
 
+const uint64_t* HdFontCells(uint32_t* count) {
+    std::lock_guard lock(g_mutex);
+    if (!g_cellSigFresh)
+        return nullptr;
+    g_cellSigFresh = false;
+    *count = uint32_t(g_cellSig.size());
+    return g_cellSig.data();
+}
+
 bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
-    if (!g_settings.hd_font)
+    g_cellSigFresh = false;
+    if (!HdFontOn())
         return false;
     std::call_once(g_once, Init);
     if (!g_ready)
@@ -1051,13 +1071,8 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
         return p[3] != 0 && (std::abs(p[0] - p[1]) > 8 || std::abs(p[1] - p[2]) > 8);
     };
     std::lock_guard lock(g_mutex);
-    // gxcore asks twice per new atlas (test with hd4x null, then draw): the cell classification of
-    // the test is kept and reused by the draw when the texels are the same (it was half the cost).
-    // The game fills the cells in reading order (21 per row) with the distinct letters of its text
-    // and leaves the rest of the buffer as it was: after a stage that is stale memory, coloured noise
-    // in hundreds of cells, never sampled ("Continue without saving" on leaving a stage, #90). A
-    // leading run of letters (empty cells allowed) is enough then; the noise after it is copied
-    // as it is, at 4x, without the smoothing.
+    // Classification cached between the test and the draw; stale cells after the letters copied as they are.
+    // Notas: docs/notas_codigo.md#hd_font-atlas-classification
     struct Cell {
         int16_t cx, cy, bw, bh;
         int code, x0, x1;
@@ -1069,6 +1084,13 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
     static bool s_strict = true, s_lead0 = false;  // s_lead0: the first cell holds a letter
     static int s_gen = 0;                          // new classifications (SH_FONT_DUMP)
     const size_t bytes = size_t(w) * h * 4;
+    // SH_FONT_PROF=1: time of each step per new atlas (hd_font_prof.txt).
+    static FILE* s_prof = std::getenv("SH_FONT_PROF") ? std::fopen("hd_font_prof.txt", "w") : nullptr;
+    using ProfClock = std::chrono::steady_clock;
+    const auto pf0 = ProfClock::now();
+    const auto pf_ms = [](ProfClock::time_point a, ProfClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
     if (!(hd4x != nullptr && s_lo.size() == bytes && std::memcmp(s_lo.data(), lo, bytes) == 0)) {
         bool strict = true;
         for (uint32_t y = 21 * kCell; y < h && strict; ++y)
@@ -1102,8 +1124,20 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
                     continue;
                 ++s_count;
                 int code = -1, x0 = 0, x1 = 0;
-                if (any && !colour && bw == kCell && bh == kCell && cy < 21)
-                    code = Classify(mask, x0, x1);
+                if (any && !colour && bw == kCell && bh == kCell && cy < 21) {
+                    // The same letters come back in every text: their recognition is kept by shape
+                    // (it was most of the 2-3 ms each new atlas spent here).
+                    std::string key(kCell * kCell / 8, '\0');
+                    for (int i = 0; i < kCell * kCell; ++i)
+                        key[size_t(i) >> 3] = char(uint8_t(key[size_t(i) >> 3]) | (mask[i] << (i & 7)));
+                    if (auto k = g_known.find(key); k != g_known.end()) {
+                        code = k->second[0], x0 = k->second[1], x1 = k->second[2];
+                    } else {
+                        code = Classify(mask, x0, x1);
+                        if (g_known.size() < 4096)
+                            g_known.emplace(std::move(key), std::array<int, 3>{code, x0, x1});
+                    }
+                }
                 s_letters += code >= 0;
                 const bool grid = cx < 21 && cy < 21;  // the partial column / row hold no letters
                 if (grid && run && code < 0)
@@ -1153,28 +1187,62 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
     const bool strict = s_strict;
     const int letters = s_letters, cells = s_count, lead = s_lead;
     const bool mostly = strict || (letters >= 4 && letters * 3 >= cells);
-    // Otherwise the atlas must start with a run of letters at the first cell, where the game puts
-    // the first one. Letters after a cell that is not one are still a real text atlas with odd
-    // cells ("Save successful" in Options, file select): it used to stay original whole. Cells up
-    // to the last letter found are smoothed, the rest (stale memory the game does not sample)
-    // copied 4x.
+    // Otherwise: a leading run of letters; cells past the last letter are copied 4x unsmoothed.
+    // Notas: docs/notas_codigo.md#hd_font-leading-letters
     const bool ok = strict ? letters > 0 : mostly || (s_lead0 && lead >= 3);
     size_t last_letter = 0;
     for (size_t i = 0; i < s_cells.size(); ++i)
         if (s_cells[i].code >= 0)
             last_letter = i;
+    const auto pf1 = ProfClock::now();
+    int pf_up = 0, pf_copy = 0, pf_let = 0;
+    double pf_fill = 0, pf_upms = 0;
     if (hd4x != nullptr && ok) {
         // hd4x is filled whole: empty space transparent white, letters from Nunito, and only the
         // cells that are not letters smoothed from the original (the 2048x2048 smoothing of the
         // whole atlas cost 80-200 ms per text screen).
         const uint32_t hw = w * kScale;
-        std::fill_n(reinterpret_cast<uint32_t*>(hd4x), size_t(hw) * h * kScale, 0x00FFFFFFu);  // 255,255,255,0
+        // gxcore hands the same buffer back for every text, holding the last atlas drawn: cells
+        // empty then and now stay as they are (clearing all 16 MB cost 1.2-1.5 ms per text).
+        static const uint8_t* s_out = nullptr;
+        static std::array<uint8_t, kGrid * kGrid> s_clear{};  // 1 = cell transparent white in s_out
+        if (s_out != hd4x) {
+            s_out = hd4x;
+            s_clear.fill(0);
+        }
+        g_cellSig.fill(0);
+        g_cellSigFresh = true;
+        std::array<uint8_t, kGrid * kGrid> used{};
+        for (const Cell& c : s_cells)
+            used[size_t(c.cy) * kGrid + c.cx] = 1;
+        for (int cy = 0; cy < kGrid; ++cy)
+            for (int cx = 0; cx < kGrid; ++cx) {
+                const size_t i = size_t(cy) * kGrid + cx;
+                if (used[i]) {
+                    s_clear[i] = 0;
+                    continue;
+                }
+                if (s_clear[i])
+                    continue;
+                s_clear[i] = 1;
+                const int bw = std::min(kCell, kAtlas - cx * kCell), bh = std::min(kCell, kAtlas - cy * kCell);
+                for (int y = 0; y < bh * kScale; ++y)
+                    std::fill_n(reinterpret_cast<uint32_t*>(&hd4x[((size_t(cy) * kHd + y) * hw + size_t(cx) * kHd) * 4]),
+                                bw * kScale, 0x00FFFFFFu);  // 255,255,255,0
+            }
+        pf_fill = pf_ms(pf1, ProfClock::now());
         for (size_t ci = 0; ci < s_cells.size(); ++ci) {
             const Cell& c = s_cells[ci];
             if (c.code < 0) {
-                if (mostly || c.lead || ci < last_letter)
+                const size_t si = size_t(c.cy) * kGrid + c.cx;
+                const int bx = c.cx * kCell, by = c.cy * kCell;
+                if (mostly || c.lead || ci < last_letter) {
+                    g_cellSig[si] = SigBlock(lo, w, h, bx - 2, by - 2, bx + c.bw + 2, by + c.bh + 2, 2);
+                    const auto pu = ProfClock::now();
                     UpscaleBlock(lo, w, h, c.cx * kCell, c.cy * kCell, c.bw, c.bh, hd4x);
-                else
+                    pf_upms += pf_ms(pu, ProfClock::now());
+                    ++pf_up;
+                } else if ((++pf_copy, g_cellSig[si] = SigBlock(lo, w, h, bx, by, bx + c.bw, by + c.bh, 3), true))
                     for (int y = 0; y < c.bh * kScale; ++y) {  // stale memory: plain 4x copy
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(
                             &lo[((size_t(c.cy) * kCell + y / kScale) * w + size_t(c.cx) * kCell) * 4]);
@@ -1186,14 +1254,21 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
                 continue;
             }
             const std::vector<uint8_t>& a = Draw(c.code, c.x0, c.x1);
-            for (int y = 0; y < kHd; ++y) {
-                uint8_t* row = &hd4x[((size_t(c.cy) * kHd + y) * hw + size_t(c.cx) * kHd) * 4 + 3];
+            ++pf_let;
+            g_cellSig[size_t(c.cy) * kGrid + c.cx] = SigMix(SigMix(SigMix(4, uint64_t(c.code)), uint64_t(c.x0)), uint64_t(c.x1)) | 1u;
+            for (int y = 0; y < kHd; ++y) {  // white, coverage in alpha (the cell is not cleared first)
+                uint32_t* row = reinterpret_cast<uint32_t*>(&hd4x[((size_t(c.cy) * kHd + y) * hw + size_t(c.cx) * kHd) * 4]);
                 const uint8_t* src = &a[size_t(y) * kHd];
                 for (int x = 0; x < kHd; ++x)
-                    row[size_t(x) * 4] = src[x];
+                    row[x] = 0x00FFFFFFu | uint32_t(src[x]) << 24;
             }
         }
     }
+    if (s_prof != nullptr)
+        std::fprintf(s_prof, "%s clasif %.2f | fill %.2f letras %d bloques %d (%.2f ms) copia %d | total %.2f ms\n",
+                     hd4x ? "draw" : "test", pf_ms(pf0, pf1), pf_fill, pf_let, pf_up, pf_upms, pf_copy,
+                     pf_ms(pf0, ProfClock::now())),
+            std::fflush(s_prof);
     // SH_FONT_DUMP: the redrawn atlas too (atlasNNN_hd.raw, 4x), once per new atlas.
     static const char* s_dumpHd = std::getenv("SH_FONT_DUMP");
     static int s_hdLast = 0;
@@ -1219,14 +1294,96 @@ bool HdFontAtlas(const uint8_t* lo, uint32_t w, uint32_t h, uint8_t* hd4x) {
     return ok;
 }
 
+// cache\hd_font_letters.bin: "SHFL", u32 version, u64 signature of what recognising and drawing
+// depend on (reference letters, Nunito metrics), u32 count, then per letter the 72-byte cell shape,
+// i32 letter, i16 ink x0, i16 ink x1. Another signature (new references, other font): ignored.
+constexpr uint32_t kKnownVersion = 1;
+constexpr size_t kKnownKey = kCell * kCell / 8, kKnownRec = kKnownKey + 8;
+
+uint64_t KnownSig() {
+    uint64_t h = 0x5348464Cull ^ kKnownVersion;
+    const auto mix = [&h](const void* p, size_t n) { h = XXH3_64bits_withSeed(p, n, h); };
+    for (const Ref& r : g_refs) {
+        const int32_t v[6] = {int32_t(r.ch), r.top, r.bottom, r.width, r.desc ? 1 : 0, r.cue.acc ? 1 : 0};
+        mix(v, sizeof v);
+        mix(r.f, sizeof r.f);
+        mix(&r.cue.openR, sizeof r.cue.openR);
+        mix(&r.cue.kind, sizeof r.cue.kind);
+        mix(r.cue.a, sizeof r.cue.a);
+    }
+    const float m[2] = {g_capH, g_base};
+    mix(m, sizeof m);
+    return h;
+}
+
+
+void LoadKnown() {
+    std::vector<uint8_t> f;
+    if (!CacheRead("hd_font_letters.bin", f) || f.size() < 20 || std::memcmp(f.data(), "SHFL", 4) != 0 ||
+        Le32(&f[4]) != kKnownVersion)
+        return;
+    uint64_t sig = 0;
+    std::memcpy(&sig, &f[8], 8);
+    const size_t n = Le32(&f[16]);
+    if (sig != KnownSig() || f.size() < 20 + n * kKnownRec) {
+        Log("hd font: hd_font_letters.bin de otra versión, se ignora");
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t drawn = 0;
+    for (size_t i = 0; i < n;) {
+        std::lock_guard lock(g_mutex);  // a few letters at a time: a text atlas waits less
+        for (size_t k = 0; k < 4 && i < n; ++k, ++i) {
+            const uint8_t* r = &f[20 + i * kKnownRec];
+            int16_t x0 = 0, x1 = 0;
+            std::memcpy(&x0, r + kKnownKey + 4, 2);
+            std::memcpy(&x1, r + kKnownKey + 6, 2);
+            const int code = int32_t(Le32(r + kKnownKey));
+            if (!g_known.emplace(std::string(reinterpret_cast<const char*>(r), kKnownKey), std::array<int, 3>{code, x0, x1})
+                     .second)
+                continue;
+            if (code >= 0)
+                Draw(code, x0, x1), ++drawn;
+        }
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_known_saved = g_known.size();
+    }
+    Log("hd font: %zu letras aprendidas en otras partidas, %zu dibujadas (%.0f ms)", n, drawn,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// Writes the letters learned so far when there are new ones (own thread: no file work on the game's).
+void SaveKnown() {
+    std::vector<uint8_t> f;
+    {
+        std::lock_guard lock(g_mutex);
+        if (g_known.size() == g_known_saved)  // (letters are only learned once Init is done)
+            return;
+        g_known_saved = g_known.size();
+        f.resize(20 + g_known.size() * kKnownRec);
+        std::memcpy(f.data(), "SHFL", 4);
+        const uint32_t ver = kKnownVersion, n = uint32_t(g_known.size());
+        const uint64_t sig = KnownSig();
+        std::memcpy(&f[4], &ver, 4), std::memcpy(&f[8], &sig, 8), std::memcpy(&f[16], &n, 4);
+        size_t o = 20;
+        for (const auto& [key, v] : g_known) {
+            std::memcpy(&f[o], key.data(), kKnownKey);
+            const int32_t code = v[0];
+            const int16_t x0 = int16_t(v[1]), x1 = int16_t(v[2]);
+            std::memcpy(&f[o + kKnownKey], &code, 4), std::memcpy(&f[o + kKnownKey + 4], &x0, 2),
+                std::memcpy(&f[o + kKnownKey + 6], &x1, 2);
+            o += kKnownRec;
+        }
+    }
+    std::thread([f = std::move(f)] { CacheWrite("hd_font_letters.bin", f); }).detach();
+}
+
 // Reference letters and the subtitle sheets built off the render thread when the game starts, so
 // the first text that appears does not wait for them (about 0.6 s).
 void Preload() {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#else
-    setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 5);  // per thread on Linux
-#endif
+    plat::LowerThreadPriority();
     std::call_once(g_once, Init);
     if (!g_ready)
         return;
@@ -1241,6 +1398,7 @@ void Preload() {
         if (g_sheets[i].hd.empty())
             BuildSheet(g_sheets[i]);
     }
+    LoadKnown();
     Log("hd font: precargada");
 }
 
@@ -1253,8 +1411,11 @@ void HdFontPreload() {
     std::thread(Preload).detach();
 }
 
+void HdFontSaveLetters() { SaveKnown(); }
+
 void HdFontInit() {
     gxruntime::gxcore::g_hd_font_atlas = HdFontAtlas;
+    gxruntime::gxcore::g_hd_font_cells = HdFontCells;
     HdFontPreload();
 }
 

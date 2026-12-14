@@ -7,6 +7,7 @@
 #include <SDL3/SDL_audio.h>
 #include <array>
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -23,7 +24,12 @@
 #if GXRUNTIME_HAS_AURORA_RECOMP
 namespace aurora::gfx::gxcore {
 bool submit_draw_plan(const gxruntime::gxcore::DrawPlan& plan);
+bool submit_draw_plan_vs(const gxruntime::gxcore::DrawPlan& plan, const gxruntime::gxcore::VertexShaderConstants& vs);
 void copy_efb_to_texture(const gxruntime::gxcore::EfbCopyCommand& cmd);
+// Frame interpolation: texel hashes of the next game frame worked out ahead (gxcore_draw.cpp).
+void prehash_begin();
+void prehash_plan(const gxruntime::gxcore::DrawPlan& plan);
+void prehash_use(bool on);
 void reset_texture_cache();
 }
 #endif
@@ -44,6 +50,13 @@ void record_copy(const gxruntime::gxcore::EfbCopyCommand& cmd);
 void frame_complete();
 void note_retrace(std::int64_t steady_ns);  // the VI retrace (steady_clock ns) of the frame being presented
 void pump();
+// Present thread (SH_PRESENT_THREAD, on by default): in-between frames and each game frame's first
+// present are drawn there; the render thread only parses (the game waits on it), so more presents
+// never hold up the game.
+bool threaded();
+void set_threaded(bool on);
+unsigned long long presents();
+bool odd_frame();  // paridad del frame de juego (modos =2 de verificación)
 std::chrono::steady_clock::time_point deadline(std::chrono::steady_clock::time_point fallback);
 }
 #endif
@@ -173,10 +186,21 @@ unsigned long long ull_env(const char* name, unsigned long long fallback);
 long long_env(const char* name, long fallback);
 void log_callback(AuroraLogLevel level, const char* module, const char* message, unsigned int);
 void poll_events();
+void poll_events_owed();  // a poll skipped while the present thread drew: now if it is free
+// The window, Dawn surface and ImGui state: the present thread holds it while it draws, the render
+// thread while it polls events and switches interpolation on or off.
+std::mutex& gfx_mutex();
+// Window (render) thread: take gfx_mutex while still dispatching window messages (the present thread
+// may hold it inside a call that waits on this thread's message loop: never block it outright).
+void lock_gfx_pumping(std::unique_lock<std::mutex>& lk);
+void pump_window_events();
+void present_wake();  // a game frame is ready for the present thread
 
 // Threaded GX (aurora_gx_thread.cpp).
 bool gx_thread_active();
+int gx_game_blocked_kind();  // 1: present/sync wait, 2: fences pending, 4: game FIFO not parsed yet (SH_INTERP_BLOCK)
 bool gx_game_blocked();  // the game thread waits on the render thread (sync, frame in flight, fence)
+bool gx_backlog();       // game FIFO not parsed yet (chunks queued / being parsed): the game comes first
 void gx_thread_write(u64 value, u8 size);
 void gx_thread_display_list(const void* data, u32 size);
 void gx_thread_present();

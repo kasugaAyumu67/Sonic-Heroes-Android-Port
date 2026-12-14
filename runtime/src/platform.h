@@ -35,6 +35,7 @@ void IdleWake();
 void StartThread(const char* name, void (*fn)(void*), void* arg);  // detached
 void SetThreadName(const char* name);
 void SleepMs(unsigned ms);
+void LowerThreadPriority();  // calling thread below normal (background preparation work)
 void TimerResolution1ms();  // finer Sleep granularity where the OS needs asking (Windows)
 unsigned long ThreadId();
 
@@ -64,6 +65,12 @@ std::filesystem::path PathFromUtf8(const std::string& s);
 std::filesystem::path FstName(const std::string& shift_jis);  // disc (Shift-JIS) name -> file name
 const std::vector<std::string>& Args();  // command line, UTF-8, argv[0] included
 void SetArgs(int argc, char** argv);      // POSIX: from main()
+#ifdef __ANDROID__
+// Android: copies SonicHeroes.pak from the APK's assets into ResourceDir() (SDL reads the assets).
+void StageAndroidAssets();
+// Writes one line straight to android-stdio.log (startup progress markers).
+void AndroidTrace(const char* msg);
+#endif
 
 // Errors.
 void ErrorBox(const char* title, const char* message);

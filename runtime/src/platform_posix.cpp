@@ -1,11 +1,16 @@
 // POSIX (Linux) side of the platform layer. See platform.h.
 #include "platform.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_system.h>
+#endif
 
 #include <SDL3/SDL_messagebox.h>
 
 #include <iconv.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -17,6 +22,88 @@
 #include <mutex>
 #include <thread>
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <signal.h>
+// Android only: everything the process prints goes to files/android-stdio.log in the app's data folder
+// (readable from a file manager / adb pull, no logcat needed), and fatal signals are written there with the
+// faulting address and program counter. Runs when libmain.so loads, so it covers crashes before SDL starts;
+// the path is fixed (not from SDL) because SDL's JNI helpers are not ready that early.
+namespace {
+constexpr char kAndroidStdioLog[] =
+    "/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes/files/android-stdio.log";
+int g_stdioLogFd = -1;
+
+void LogRaw(const char* s) {
+    if (g_stdioLogFd >= 0)
+        (void)!write(g_stdioLogFd, s, strlen(s));
+}
+
+void LogHex(uintptr_t v) {
+    char buf[24];
+    int n = 0;
+    do {
+        buf[n++] = "0123456789abcdef"[v & 15];
+        v >>= 4;
+    } while (v != 0);
+    char out[32];
+    int k = 0;
+    out[k++] = '0';
+    out[k++] = 'x';
+    while (n > 0)
+        out[k++] = buf[--n];
+    out[k] = '\0';
+    LogRaw(out);
+}
+
+void OnFatalSignal(int sig, siginfo_t* info, void* uctx) {
+    LogRaw("\n*** fatal signal ");
+    LogHex((uintptr_t)sig);
+    LogRaw(" at address ");
+    LogHex((uintptr_t)(info ? info->si_addr : nullptr));
+#if defined(__aarch64__)
+    if (uctx) {
+        const auto* uc = static_cast<const ucontext_t*>(uctx);
+        LogRaw(" pc ");
+        LogHex((uintptr_t)uc->uc_mcontext.pc);
+        LogRaw(" lr ");
+        LogHex((uintptr_t)uc->uc_mcontext.regs[30]);
+        Dl_info di{};
+        if (dladdr((const void*)uc->uc_mcontext.pc, &di) && di.dli_sname) {
+            LogRaw(" in ");
+            LogRaw(di.dli_sname);
+        }
+    }
+#endif
+    LogRaw("\n");
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+__attribute__((constructor)) void StartAndroidStdioLog() {
+    // Once per second: where the game is (pc~), frames presented, retraces and draws. Diagnostic for a black screen.
+    setenv("SH_TRACE_PC", "1", 1);
+    // Android creates the app's external folder lazily, so it may not exist yet on a first launch.
+    mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes", 0775);
+    mkdir("/storage/emulated/0/Android/data/com.heroesrecomp.sonicheroes/files", 0775);
+    g_stdioLogFd = open(kAndroidStdioLog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (g_stdioLogFd < 0)
+        return;  // folder missing or no access: the game still runs, without this file
+    dup2(g_stdioLogFd, STDOUT_FILENO);
+    dup2(g_stdioLogFd, STDERR_FILENO);
+    struct sigaction sa {};
+    sa.sa_sigaction = OnFatalSignal;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+        sigaction(sig, &sa, nullptr);
+    LogRaw("android-stdio log started\n");
+}
+}  // namespace
+#endif
+
 namespace sh::plat {
 
 void* Reserve(size_t size) {
@@ -25,23 +112,83 @@ void* Reserve(size_t size) {
 }
 bool Commit(void* p, size_t size) { return mprotect(p, size, PROT_READ | PROT_WRITE) == 0; }
 
-// ---- Fibers: ucontext on an mmap'd stack with a guard page below it.
+// ---- Fibers. Android/arm64: a small assembly switch, because bionic at minSdk 29 has no
+// getcontext/makecontext/swapcontext for arm64. Elsewhere: ucontext on an mmap'd stack with a guard page.
+// All fibers run on the same OS thread; only the stack pointer and callee-saved registers change.
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define SH_FIBER_ASM 1
+__asm__(
+    ".text\n"
+    ".global sh_fiber_switch\n"
+    ".type sh_fiber_switch,%function\n"
+    "sh_fiber_switch:\n"  // x0 = void** save_sp, x1 = void* load_sp
+    "  sub sp, sp, #176\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp x29, x30, [sp, #80]\n"
+    "  stp d8, d9, [sp, #96]\n"
+    "  stp d10, d11, [sp, #112]\n"
+    "  stp d12, d13, [sp, #128]\n"
+    "  stp d14, d15, [sp, #144]\n"
+    "  mov x2, sp\n"
+    "  str x2, [x0]\n"
+    "  mov sp, x1\n"
+    "  ldp x19, x20, [sp, #0]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #48]\n"
+    "  ldp x27, x28, [sp, #64]\n"
+    "  ldp x29, x30, [sp, #80]\n"
+    "  ldp d8, d9, [sp, #96]\n"
+    "  ldp d10, d11, [sp, #112]\n"
+    "  ldp d12, d13, [sp, #128]\n"
+    "  ldp d14, d15, [sp, #144]\n"
+    "  add sp, sp, #176\n"
+    "  ret\n"
+    ".global sh_fiber_boot\n"
+    ".type sh_fiber_boot,%function\n"
+    "sh_fiber_boot:\n"  // first switch lands here: x19 = Fiber*, x20 = entry C function
+    "  mov x0, x19\n"
+    "  blr x20\n"
+    "  brk #0\n");
+extern "C" void sh_fiber_switch(void** save_sp, void* load_sp);
+extern "C" void sh_fiber_boot();
+#else
+#define SH_FIBER_ASM 0
+#endif
+
 namespace {
+constexpr size_t kGuard = 64 * 1024;
+
 struct Fiber {
+#if SH_FIBER_ASM
+    void* sp = nullptr;
+#else
     ucontext_t ctx{};
+#endif
     void* stack = nullptr;
     size_t stack_size = 0;
     void (*entry)(void*) = nullptr;
     void* param = nullptr;
 };
 thread_local Fiber* t_current = nullptr;
-constexpr size_t kGuard = 64 * 1024;
 
+#if SH_FIBER_ASM
+void FiberEntryC(void* p) {
+    Fiber* f = static_cast<Fiber*>(p);
+    f->entry(f->param);
+    std::abort();  // fiber entries never return
+}
+#else
 void FiberTrampoline(unsigned lo, unsigned hi) {
     Fiber* f = reinterpret_cast<Fiber*>((uintptr_t)hi << 32 | lo);
     f->entry(f->param);
     std::abort();  // fiber entries never return
 }
+#endif
 }  // namespace
 
 void* FiberFromThread() {
@@ -62,6 +209,16 @@ void* FiberCreate(size_t stack_size, void (*entry)(void*), void* param) {
     mprotect(f->stack, kGuard, PROT_NONE);
     f->entry = entry;
     f->param = param;
+#if SH_FIBER_ASM
+    // The first switch "returns" into sh_fiber_boot: x19 = fiber, x20 = FiberEntryC, x30 = sh_fiber_boot.
+    const uintptr_t top = (reinterpret_cast<uintptr_t>(f->stack) + f->stack_size) & ~uintptr_t(15);
+    auto* frame = reinterpret_cast<uintptr_t*>(top - 176);
+    memset(frame, 0, 176);
+    frame[0] = reinterpret_cast<uintptr_t>(f);                   // x19 (offset 0)
+    frame[1] = reinterpret_cast<uintptr_t>(&FiberEntryC);        // x20 (offset 8)
+    frame[11] = reinterpret_cast<uintptr_t>(&sh_fiber_boot);     // x30 (offset 88)
+    f->sp = frame;
+#else
     getcontext(&f->ctx);
     f->ctx.uc_stack.ss_sp = static_cast<char*>(f->stack) + kGuard;
     f->ctx.uc_stack.ss_size = stack_size;
@@ -69,6 +226,7 @@ void* FiberCreate(size_t stack_size, void (*entry)(void*), void* param) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(f);
     makecontext(&f->ctx, reinterpret_cast<void (*)()>(FiberTrampoline), 2, (unsigned)(v & 0xFFFFFFFFu),
                 (unsigned)(v >> 32));
+#endif
     return f;
 }
 
@@ -76,7 +234,11 @@ void FiberSwitch(void* fiber) {
     Fiber* from = t_current;
     Fiber* to = static_cast<Fiber*>(fiber);
     t_current = to;
+#if SH_FIBER_ASM
+    sh_fiber_switch(&from->sp, to->sp);
+#else
     swapcontext(&from->ctx, &to->ctx);
+#endif
 }
 
 void FiberDelete(void* fiber) {
@@ -129,15 +291,77 @@ void SetThreadName(const char* name) {
     pthread_setname_np(pthread_self(), buf);
 }
 void SleepMs(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+void LowerThreadPriority() { setpriority(PRIO_PROCESS, id_t(gettid()), 5); }  // per thread on Linux
 void TimerResolution1ms() {}
 unsigned long ThreadId() { return (unsigned long)gettid(); }
 
 // ---- Files and environment.
+#ifdef __ANDROID__
+// The executable sits in the read-only native library folder, so the game's files go to the app's
+// external files folder (Android/data/<package>/files): no permission needed, and adb can reach it.
+std::filesystem::path AndroidFilesDir() {
+    static const std::filesystem::path dir = [] {
+        const char* p = SDL_GetAndroidExternalStoragePath();
+        if (p == nullptr || *p == '\0')
+            p = SDL_GetAndroidInternalStoragePath();
+        if (p == nullptr || *p == '\0')
+            return std::filesystem::current_path();
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        return std::filesystem::path(p);
+    }();
+    return dir;
+}
+#endif
 std::filesystem::path ResourceDir() {
+#ifdef __ANDROID__
+    return AndroidFilesDir();
+#else
     std::error_code ec;
     const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::filesystem::current_path() : exe.parent_path();
+#endif
 }
+#ifdef __ANDROID__
+void AndroidTrace(const char* msg) {
+    LogRaw(msg);
+    LogRaw("\n");
+}
+
+// The .pak files (our own drawings: HD font, button art) are packed in the APK's assets. SDL reads
+// them from there; the runtime reads them from ResourceDir(), so they are copied over on every start
+// (written under a temporary name first, so a failed copy never leaves a broken pak behind).
+void StageAndroidAssets() {
+    const char* name = "SonicHeroes.pak";
+    AndroidTrace("stage: opening pak");
+    SDL_IOStream* in = SDL_IOFromFile(name, "rb");
+    AndroidTrace(in ? "stage: pak opened" : "stage: no pak in assets");
+    if (in == nullptr)
+        return;  // not packaged: the game runs with the system fonts and the plain button art
+    std::vector<uint8_t> bytes;
+    const Sint64 size = SDL_GetIOSize(in);
+    if (size > 0 && size < (Sint64(64) << 20)) {
+        bytes.resize((size_t)size);
+        if (SDL_ReadIO(in, bytes.data(), bytes.size()) != bytes.size())
+            bytes.clear();
+    }
+    SDL_CloseIO(in);
+    if (bytes.empty())
+        return;
+    const std::filesystem::path dst = ResourceDir() / name;
+    const std::filesystem::path tmp = dst.string() + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr)
+        return;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    std::fclose(f);
+    std::error_code ec;
+    if (ok)
+        std::filesystem::rename(tmp, dst, ec);
+    else
+        std::filesystem::remove(tmp, ec);
+}
+#endif
 // Started by RecompLauncher: RECOMPLAUNCHER set, or a launcher install (see LauncherGameDir).
 bool FromRecompLauncher() {
     const char* v = std::getenv("RECOMPLAUNCHER");
@@ -188,6 +412,9 @@ std::filesystem::path ExeDir() {
     return ResourceDir();
 }
 std::filesystem::path UserDataDir() {
+#ifdef __ANDROID__
+    return AndroidFilesDir() / "cache";  // HOME is not set on Android
+#endif
     if (auto d = LauncherGameDir(); !d.empty())
         return d / "cache" / "shaders";  // custom_assets' CacheDir is cache/generated beside it
     // Same place SDL_GetPrefPath(nullptr, "Sonic Heroes") uses (aurora's caches).

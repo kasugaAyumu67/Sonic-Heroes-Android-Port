@@ -17,6 +17,7 @@
 #include <iterator>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -26,6 +27,42 @@
 #include <vector>
 
 extern "C" void aurora_backend_present_impl(void);
+
+namespace {
+// SH_THREAD_PRIO (1 por defecto = por encima de lo normal, 0 = no, 2 = la mas alta): ver render_worker.cpp.
+void boost_thread() {
+#if defined(_WIN32)
+    static const int prio = [] {
+        const char* v = std::getenv("SH_THREAD_PRIO");
+        const int m = v != nullptr ? std::atoi(v) : 1;
+        return m <= 0 ? 0 : m >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+    }();
+    if (prio != 0)
+        SetThreadPriority(GetCurrentThread(), prio);
+#endif
+}
+
+// Sleeps until t with sub-millisecond precision: a high-resolution waitable timer on Windows (the system
+// waits round to ~1 ms there), sleep_until elsewhere (already precise).
+void precise_sleep_until(std::chrono::steady_clock::time_point t) {
+#if defined(_WIN32)
+    static thread_local HANDLE s_timer =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    const auto left = t - std::chrono::steady_clock::now();
+    if (left <= std::chrono::steady_clock::duration::zero())
+        return;
+    if (s_timer != nullptr) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(std::chrono::duration_cast<std::chrono::nanoseconds>(left).count() / 100);
+        if (due.QuadPart < 0 && SetWaitableTimerEx(s_timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            WaitForSingleObject(s_timer, INFINITE);
+            return;
+        }
+    }
+#endif
+    std::this_thread::sleep_until(t);
+}
+}  // namespace
 
 namespace gx_aurora {
 namespace {
@@ -43,18 +80,44 @@ struct GxEvent {
     bool early = false;          // Fence completed ahead of its chunk (early_fences)
 };
 
+// The FIFO bytes of a chunk, appended 1-4 bytes at a time (every GX write of the game): a plain
+// buffer written in place. std::vector::insert was an out-of-line call per write (~2 % of the game
+// thread in levels).
+struct FifoBytes {
+    std::unique_ptr<std::uint8_t[]> p;
+    std::size_t n = 0, cap = 0;
+    void grow(std::size_t c) {
+        std::unique_ptr<std::uint8_t[]> q(new std::uint8_t[c]);
+        if (n != 0)
+            std::memcpy(q.get(), p.get(), n);
+        p = std::move(q);
+        cap = c;
+    }
+    void reserve(std::size_t c) {
+        if (c > cap)
+            grow(c);
+    }
+    std::uint8_t* append(std::size_t k) {
+        if (cap - n < k)
+            grow(std::max(cap * 2, n + k));
+        std::uint8_t* w = p.get() + n;
+        n += k;
+        return w;
+    }
+    std::size_t size() const { return n; }
+    const std::uint8_t* data() const { return p.get(); }
+    std::uint8_t operator[](std::size_t i) const { return p[i]; }
+    void clear() { n = 0; }
+};
+
 struct GxChunk {
-    std::vector<std::uint8_t> fifo;
+    FifoBytes fifo;
     std::vector<std::uint8_t> data;
     std::vector<GxEvent> events;
 };
 
-// Publish mid-frame once this much FIFO is buffered so parsing overlaps the
-// game producing the rest of the frame. Small: RenderWare waits on draw-sync
-// tokens (GXSetDrawSync + GXReadDrawSync spin) ~3 times per frame, and each
-// wait lasts as long as the render thread needs to parse the unpublished
-// backlog. 48 KB: 1.27 ms per wait (3.8 ms/frame of game-thread spinning in
-// Seaside Hill); 8 KB: 0.11 ms (0.32 ms/frame), less total CPU too.
+// Publish every 8 KB of FIFO so the render thread parses while the game builds the frame.
+// Notas: docs/notas_codigo.md#aurora_gx_thread-publish-size
 constexpr std::size_t kPublishBytes = 8 * 1024;
 // SH_GX_PUBLISH_KB overrides the mid-frame publish size (tuning).
 const std::size_t g_publish_bytes = [] {
@@ -66,7 +129,14 @@ const std::size_t g_publish_bytes = [] {
 std::mutex g_mutex;
 std::condition_variable g_ready_cv;   // render thread waits for chunks
 std::condition_variable g_space_cv;   // game thread waits for frames/syncs
+// Present thread (frame interpolation): woken by each recorded game frame and by its own tick.
+std::mutex g_pres_mutex;
+std::condition_variable g_pres_cv;
+bool g_pres_kick = false;
+bool g_pres_stop = false;
+std::atomic<bool> g_pres_exited{false};
 std::deque<std::unique_ptr<GxChunk>> g_ready;
+std::atomic<int> g_backlog{0};  // chunks published and not parsed yet, + 1 while one is parsed
 std::vector<std::unique_ptr<GxChunk>> g_free;
 std::unique_ptr<GxChunk> g_cur;  // game-thread owned
 int g_frames_in_flight = 0;
@@ -78,6 +148,7 @@ bool g_game_done = false;
 std::atomic<bool> g_active{false};
 std::thread::id g_render_thread;
 unsigned long g_render_os_tid = 0;
+unsigned long g_present_os_tid = 0;  // SH_PROF ...:present
 unsigned long g_game_os_tid = 0;
 void (*g_present_callback)() = nullptr;
 std::int64_t (*g_retrace_source)() = nullptr;
@@ -107,6 +178,7 @@ std::unique_ptr<GxChunk> take_free_locked() {
 void publish() {
     std::lock_guard lk(g_mutex);
     g_ready.push_back(std::move(g_cur));
+    g_backlog.fetch_add(1, std::memory_order_relaxed);
     g_cur = take_free_locked();
     g_ready_cv.notify_one();
 }
@@ -117,17 +189,8 @@ constexpr std::size_t kFeedPiece = 1024;
 
 void feed_piece(const std::uint8_t* p, std::size_t n);
 
-// 60 FPS without vsync (mailbox, the default): a game frame is presented at a steady point after its
-// VI retrace (the console shows a frame at a retrace), not as soon as it is drawn. Mailbox shows a
-// frame at the first refresh after it is done; the moment it is done varies by a few milliseconds
-// with the game's and the renderer's work, and on a 120-240 Hz display that moved frames across
-// refreshes (held 2, 3 or 4 refreshes: a choppy 60, #70). With vsync on, the swap chain's wait
-// already ties presents to the display: off. The point is when frames have been ready lately (95th
-// percentile of the last 64) plus 1 ms, at most 9 ms (Linux 14) after the retrace; a frame ready later is
-// presented at once. Not while interpolating (it has its own clock). The wait ignores the game
-// waiting on this thread (it does GXDrawDone right after each frame and then idles until the next
-// retrace), but when the game misses a retrace (loading, heavy scenes) pacing pauses for a second:
-// holding a busy game slowed it down (a load spike once held every frame ~14 ms for 20 s).
+// 60 FPS without vsync: present at a steady point after the retrace (p95 ready time + 1 ms, #70).
+// Notas: docs/notas_codigo.md#aurora_gx_thread-60-fps-pacing
 double pace_wait(std::int64_t retrace_ns, std::int64_t now_ns, double* lat_out);
 
 void pace_present(std::int64_t retrace_ns, std::int64_t handed_ns) {
@@ -156,13 +219,9 @@ void pace_present(std::int64_t retrace_ns, std::int64_t handed_ns) {
 }
 
 void complete_fence(GxEvent& ev);
-// Fences queued behind the present being paced: the game waits on them (RenderWare sets a draw-sync
-// token right after GXCopyDisp and spins on it) while this thread sleeps until the pacing point, so
-// the game stood still 1.3-4.3 ms a frame. A fence only promises that the commands before it have
-// read guest memory; when everything before it in the queued chunks just sets registers (NOP, CP,
-// direct XF, BP, vertex-cache invalidate: nothing read from guest memory), it is completed now.
-// Caller holds g_mutex.
-bool fifo_registers_only(const std::vector<std::uint8_t>& f, std::size_t from, std::size_t to) {
+// Fences behind only register writes complete at once (the game spins on them). Caller holds g_mutex.
+// Notas: docs/notas_codigo.md#aurora_gx_thread-early-fences
+bool fifo_registers_only(const FifoBytes& f, std::size_t from, std::size_t to) {
     std::size_t i = from;
     while (i < to) {
         const std::uint8_t op = f[i];
@@ -283,11 +342,22 @@ double pace_wait(std::int64_t retrace_ns, std::int64_t now_ns, double* lat_out) 
 }
 
 void feed(const std::uint8_t* p, std::size_t n) {
+    // SH_INTERP_PUMP_PIECE (0 por defecto = no): con interpolación, un present intermedio también entre trozos del parseo si
+    // le toca; 2 = solo en los frames de juego impares (verificación). Apagado desde 2026-12-09: con el FIFO del
+    // juego primero solo pintaba el primer present del frame nuevo, dentro del parseo del siguiente: +1,1-1,5 ms
+    // de parseo (Seaside Hill a 165, exe release: 4,0-4,4 ms con él, 2,6-3,3 ms sin él) y las vallas del juego
+    // esperaban a ese present.
+    static const int s_pump = [] {
+        const char* v = std::getenv("SH_INTERP_PUMP_PIECE");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
     while (n != 0) {
         const std::size_t k = n < kFeedPiece ? n : kFeedPiece;
         feed_piece(p, k);
         p += k;
         n -= k;
+        if (s_pump != 0 && n != 0 && !interp::threaded() && (s_pump == 1 || interp::odd_frame()))
+            interp::pump();
     }
 }
 
@@ -378,16 +448,26 @@ bool gx_thread_active() { return g_active.load(std::memory_order_relaxed); }
 // Frame interpolation draws its in-between frames only while this is false: the game's own
 // frames come first (an in-between frame while the game waits slowed the game below 60): present
 // and sync waits, and queued fences (GXDrawDone: the game's threads sleep until the callback).
+int gx_game_blocked_kind() {
+    return (g_game_waiting.load(std::memory_order_relaxed) > 0 ? 1 : 0) |
+           (g_fences_pending.load(std::memory_order_relaxed) > 0 ? 2 : 0) |
+           (g_backlog.load(std::memory_order_relaxed) > 0 ? 4 : 0);
+}
+
+// The game's FIFO first (2026-12-09, Seaside Hill at 165: an in-between frame drawn after each chunk while
+// more chunks waited left 7-9 ms of parsing for the frame's fences; the game waited 9-14 ms on them,
+// missed its retrace and ran 33 ms frames, 40-55 frames/s). In-between frames only fill idle time.
+bool gx_backlog() { return g_backlog.load(std::memory_order_relaxed) > 0; }
+
 bool gx_game_blocked() {
     return g_game_waiting.load(std::memory_order_relaxed) > 0 || g_fences_pending.load(std::memory_order_relaxed) > 0;
 }
 
 void gx_thread_write(u64 value, u8 size) {
-    std::vector<std::uint8_t>& f = g_cur->fifo;
-    std::uint8_t be[8];
+    FifoBytes& f = g_cur->fifo;
+    std::uint8_t* w = f.append(size);  // capacity reserved: no realloc
     for (unsigned i = 0; i < size; ++i)
-        be[i] = static_cast<std::uint8_t>(value >> ((size - 1u - i) * 8u));
-    f.insert(f.end(), be, be + size);  // capacity reserved: no zero-fill, no realloc
+        w[i] = static_cast<std::uint8_t>(value >> ((size - 1u - i) * 8u));
     if (f.size() >= g_publish_bytes)
         publish();
 }
@@ -442,6 +522,73 @@ void gx_thread_fence(void (*cb)(std::uint32_t), std::uint32_t arg) {
     publish();
 }
 
+std::mutex& gfx_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+void present_wake() {
+    {
+        std::lock_guard lk(g_pres_mutex);
+        g_pres_kick = true;
+    }
+    g_pres_cv.notify_one();
+}
+
+namespace {
+// Draws the game frames the render thread recorded (first present) and the frames in between, on the
+// interpolation clock. Normal priority: parsing (render thread) and the game (both above normal) get the
+// CPU first on machines with few cores; the in-between frames take what is left.
+void present_main() {
+#if defined(_WIN32)
+    SetThreadDescription(GetCurrentThread(), L"SH present");
+    g_present_os_tid = GetCurrentThreadId();
+#endif
+    static const int s_precise_us = [] {  // as on the render thread (SH_INTERP_PRECISE)
+        const char* v = std::getenv("SH_INTERP_PRECISE");
+        return v != nullptr ? std::atoi(v) : 600;
+    }();
+    unsigned long long last = 0;
+    bool idle_due = false;  // the last pass found its tick due and drew nothing (game first, no slot)
+    for (;;) {
+        const auto now0 = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point wake;
+        {
+            std::lock_guard g(gfx_mutex());
+            wake = interp::deadline(now0 + std::chrono::milliseconds(50));
+        }
+        // Due but nothing drawn last time (the game blocked on the render thread, no free frame slot):
+        // look again in a moment instead of spinning.
+        if (idle_due && wake <= now0)
+            wake = now0 + std::chrono::microseconds(250);
+        {
+            std::unique_lock lk(g_pres_mutex);
+            const auto kicked = [] { return g_pres_kick || g_pres_stop; };
+            if (s_precise_us > 0 && wake - now0 < std::chrono::milliseconds(50)) {
+                g_pres_cv.wait_until(lk, wake - std::chrono::microseconds(s_precise_us), kicked);
+                if (!kicked() && std::chrono::steady_clock::now() < wake) {
+                    lk.unlock();
+                    precise_sleep_until(wake);
+                    lk.lock();
+                }
+            } else {
+                g_pres_cv.wait_until(lk, wake, kicked);
+            }
+            if (g_pres_stop)
+                break;
+            g_pres_kick = false;
+        }
+        const auto t = std::chrono::steady_clock::now();
+        std::lock_guard g(gfx_mutex());
+        interp::pump();
+        const unsigned long long n = interp::presents();
+        idle_due = n == last && wake <= t;
+        last = n;
+    }
+    g_pres_exited.store(true, std::memory_order_release);
+}
+}  // namespace
+
 }  // namespace gx_aurora
 
 extern "C" {
@@ -462,6 +609,7 @@ void dol_aurora_set_retrace_source(long long (*source)(void)) {
 // OS thread id of the render thread (Windows; 0 elsewhere): the hang watchdog walks its stack.
 unsigned long dol_aurora_render_tid() { return gx_aurora::g_render_os_tid; }
 unsigned long dol_aurora_game_tid() { return gx_aurora::g_game_os_tid; }
+unsigned long dol_aurora_present_tid() { return gx_aurora::g_present_os_tid; }
 
 void dol_aurora_render_status(unsigned long long* beat, int* phase) {
     *beat = gx_aurora::g_render_beat.load(std::memory_order_relaxed);
@@ -494,6 +642,7 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
 #ifdef _WIN32
     g_render_os_tid = GetCurrentThreadId();
 #endif
+    boost_thread();
     {
         std::lock_guard lk(g_mutex);
         g_cur = take_free_locked();
@@ -509,6 +658,7 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
 #ifdef _WIN32
         g_game_os_tid = GetCurrentThreadId();
 #endif
+        boost_thread();
         *a->result = a->fn(a->user);
         {
             std::lock_guard lk(g_mutex);
@@ -560,14 +710,63 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
             last_poll = std::chrono::steady_clock::now();
         }
     };
+    // SH_PRESENT_THREAD (1 por defecto, 0 = no): los presents de la interpolacion en su propio hilo; este
+    // solo parsea (el juego espera a este hilo), asi que mas FPS no lo retrasan.
+    static const bool s_present_thread = [] {
+        const char* e = std::getenv("SH_PRESENT_THREAD");
+        return e == nullptr || *e != '0';
+    }();
+    std::thread present;
+    if (s_present_thread) {
+        interp::set_threaded(true);
+        g_pres_exited.store(false, std::memory_order_relaxed);
+        present = std::thread(present_main);
+    }
+    const bool pt = s_present_thread;
     for (;;) {
         std::unique_ptr<GxChunk> c;
         g_render_beat.fetch_add(1, std::memory_order_relaxed);
         g_render_phase.store(0, std::memory_order_relaxed);
         {
             std::unique_lock lk(g_mutex);
-            const auto wake = interp::deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
-            g_ready_cv.wait_until(lk, wake, [] { return !g_ready.empty() || g_game_done; });
+            const auto now0 = std::chrono::steady_clock::now();
+            const auto wake = pt ? now0 + std::chrono::milliseconds(50) : interp::deadline(now0 + std::chrono::milliseconds(50));
+            // SH_INTERP_SPIN (µs, 0 por defecto = no): con interpolación, la espera hasta el tick acaba ese tiempo
+            // antes y el resto se cede el hilo en bucle (la espera del sistema va a pasos de ~1 ms en Windows).
+            // Menos desviación del intervalo en Ocean Palace, pero más CPU y una prueba mala en stage07D (D3D12 a
+            // 180: 171 presents/s y el juego a 48); ver PLAN_ALTOS_FPS.md, punto 12.
+            static const int s_spin_us = [] {
+                const char* v = std::getenv("SH_INTERP_SPIN");
+                return v != nullptr ? std::atoi(v) : 0;
+            }();
+            const auto spin = std::chrono::microseconds(s_spin_us);
+            // SH_INTERP_PRECISE (1 por defecto, 0 = no): con interpolación, la espera del sistema va a pasos de
+            // ~1 ms en Windows y el tick salía hasta ~1 ms tarde (desviación del intervalo ~0,7 ms a 240). Se espera
+            // a la variable de condición hasta 1,5 ms antes del tick y el resto con un temporizador de alta
+            // resolución, sin girar (no quita CPU a los demás hilos). Datos de FIFO que lleguen en ese último
+            // tramo esperan al tick (como mucho 1,5 ms).
+            static const int s_precise_us = [] {  // lead in µs (0 = off)
+                const char* v = std::getenv("SH_INTERP_PRECISE");
+                return v != nullptr ? std::atoi(v) : 600;
+            }();
+            if (!pt && s_spin_us <= 0 && s_precise_us > 0 && interp::active() && wake - now0 < std::chrono::milliseconds(50)) {
+                const auto kLead = std::chrono::microseconds(s_precise_us);
+                g_ready_cv.wait_until(lk, wake - kLead, [] { return !g_ready.empty() || g_game_done; });
+                if (g_ready.empty() && !g_game_done && std::chrono::steady_clock::now() < wake) {
+                    lk.unlock();
+                    precise_sleep_until(wake);
+                    lk.lock();
+                }
+            } else if (!pt && s_spin_us > 0 && interp::active() && wake - now0 < std::chrono::milliseconds(50)) {
+                g_ready_cv.wait_until(lk, wake - spin, [] { return !g_ready.empty() || g_game_done; });
+                while (g_ready.empty() && !g_game_done && std::chrono::steady_clock::now() < wake) {
+                    lk.unlock();
+                    std::this_thread::yield();
+                    lk.lock();
+                }
+            } else {
+                g_ready_cv.wait_until(lk, wake, [] { return !g_ready.empty() || g_game_done; });
+            }
             if (!g_ready.empty()) {
                 c = std::move(g_ready.front());
                 g_ready.pop_front();
@@ -576,9 +775,10 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
             }
         }
         g_render_phase.store(1, std::memory_order_relaxed);
-        if (!c)
+        if (!c && !pt)
             interp::pump();  // frame interpolation: an in-between frame now, if due (game work first)
         if (!c) {
+            poll_events_owed();
             keep_responsive();
             if (g_should_quit)
                 g_space_cv.notify_all();
@@ -589,8 +789,11 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
             had_present |= ev.type == GxEventType::Present;
         g_render_phase.store(2, std::memory_order_relaxed);
         process(*c);
+        g_backlog.fetch_sub(1, std::memory_order_relaxed);  // parsed (counted at publish)
         g_render_phase.store(1, std::memory_order_relaxed);
-        interp::pump();
+        if (!pt)
+            interp::pump();
+        poll_events_owed();
         if (had_present)
             last_present = last_poll = std::chrono::steady_clock::now();  // the present polled
         else
@@ -604,6 +807,19 @@ int dol_aurora_run_threaded(int (*game_main)(void*), void* user, unsigned stack_
         }
         if (g_should_quit)
             g_space_cv.notify_all();
+    }
+    if (present.joinable()) {
+        {
+            std::lock_guard lk(g_pres_mutex);
+            g_pres_stop = true;
+        }
+        g_pres_cv.notify_one();
+        while (!g_pres_exited.load(std::memory_order_acquire)) {  // it may wait on a window message
+            pump_window_events();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        present.join();
+        interp::set_threaded(false);
     }
 #ifdef _WIN32
     WaitForSingleObject(game, INFINITE);

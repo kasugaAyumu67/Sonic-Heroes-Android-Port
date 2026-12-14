@@ -41,8 +41,20 @@ extern "C" struct AuroraRecompMenu {
   bool* skip_intro;           // Otros: boot past the logos and PRESS START, the save loaded, to the main menu
   bool* menus_4x3;            // 16:9: menus (outside levels) in 4:3 with side bars; pillarbox_2d = videos
   int* hud_layout;            // HUD mode 0 4:3, 1 16:10, 2 16:9 (replaces the hud_wide choice); null = hud_wide
-  int* keyboard_player;       // keyboard on player 1 or 2; null = hidden
   bool* two_player_60;        // Otros: 2P split screen at 60 FPS; null = hidden
+  char* controls_pad;         // Controles: controller remap "id=name|..." (512 bytes), empty = defaults; null = hidden
+  char* controls_keys;        // Controles: keyboard remap, same form
+  int* deadzone_left;         // Controles: left stick dead zone, percent 0..50 (radial), -1 = original; null = hidden
+  int* deadzone_right;        // Controles: right (C) stick dead zone, same
+  bool* invert_camera_x;      // Controles: camera (right / C stick and its keys) left-right inverted; null = hidden
+  bool* invert_camera_y;      // Controles: camera up-down inverted
+  bool* main_menu_exit;       // Otros: EXIT card in the game's main menu (runtime main_menu_exit.cpp)
+  bool* menu_east_back;       // Otros: Xbox B / PS Circle = Back in the game's menus
+  bool* hold_b_skip_cutscene;  // Otros: holding Back skips in-stage cutscenes (cutscene_skip.cpp)
+  bool* pause_modern;          // Otros: pause menu, A chooses, START / Back close it (pause_options.cpp)
+  bool* skip_ending_credits;   // Otros: START skips the ending videos and credits
+  bool* nitpick_team_blast_homing;  // Otros: Homing Attack can target Team Blast capsules
+  bool* menu_keep_bgm;  // Otros: music in Options and Save Files, as the PC release (runtime menu_bgm.cpp)
 };
 
 // Art of the PC menu, provided by the game runtime (runtime/src/menu_assets.cpp; layout shared with
@@ -101,3 +113,4 @@ void draw(const AuroraRecompMenu* menu);
 bool is_open();
 void set_open(const AuroraRecompMenu* menu, bool open);
 }  // namespace aurora::pcmenu
+

@@ -184,6 +184,17 @@ void PADSetPortForIndex(u32 index, u32 port);
 s32 PADGetIndexForPort(u32 port);
 void PADGetVidPid(u32 port, u32* vid, u32* pid);
 void PADClearPort(u32 port);
+/* Sonic Heroes: the connected controllers in index order, with the port each drives (-1 none) and
+   whether anything is pressed on it now (any button but Guide, a stick or trigger past halfway). */
+typedef struct PADControllerInfo {
+  u32 id; /* SDL instance id */
+  s32 port;
+  BOOL active;
+} PADControllerInfo;
+u32 PADListControllers(PADControllerInfo* out, u32 max);
+/* Puts a controller (SDL instance id) on a port for this run only (no saved preference, unlike
+   PADSetPortForIndex); a controller already on that port loses it. port -1: no port. */
+void PADSetPortForId(u32 id, s32 port);
 const char* PADGetName(u32 port);
 void PADSetButtonMapping(u32 port, PADButtonMapping mapping);
 void PADSetAllButtonMappings(u32 port, PADButtonMapping buttons[PAD_BUTTON_COUNT]);
@@ -203,6 +214,12 @@ void PADClearKeyBindings(u32 port);
 void PADSetKeyboardActive(u32 port, BOOL active);
 
 PADDeadZones* PADGetDeadZones(u32 port);
+/* Recomp: radial dead zone of every controller's left / right stick, percent 0..50 of the travel (the
+   rest rescaled to the full range); < 0 = the per-axis dead zones above, as before. gameMinimum: the
+   game's own per-axis dead zone, added back to every moved axis (runtime stick_options.cpp). */
+void PADSetStickDeadZones(s32 leftPercent, s32 rightPercent, s32 gameMinimum);
+/* That dead zone on a stick given as -1..1 (y up), -127..127 out (tests' scripted sticks). */
+void PADApplyStickDeadZone(f32 x, f32 y, BOOL right, s8* outX, s8* outY);
 const char* PADGetButtonName(PADButton);
 const char* PADGetNativeButtonName(u32 button);
 const char* PADGetAxisName(PADAxis);
@@ -221,6 +238,19 @@ s32 PADGetNativeButtonPressed(u32 port);
 PADSignedNativeAxis PADGetNativeAxisPulled(u32 port);
 void PADRestoreDefaultMapping(u32 port);
 void PADBlockInput(bool block);
+
+/* Analog triggers as buttons in PADButtonMapping::nativeButton (pressed past the activation zone). */
+#define PAD_NATIVE_TRIGGER_LEFT 0x100u
+#define PAD_NATIVE_TRIGGER_RIGHT 0x101u
+/* One button mapping for every controller (the player's remap), or NULL for each controller's
+ * default. Also applied to controllers connected later. With it the analog L / R values come only
+ * from a trigger mapped to L / R (a button there gives the full press). */
+void PADSetUserButtonMapping(const PADButtonMapping* buttons /* [PAD_BUTTON_COUNT] */);
+BOOL PADGetUserButtonMapping(PADButtonMapping* out /* [PAD_BUTTON_COUNT] */);
+/* The default mapping of the first controller (by its type), with L / R on the triggers. */
+void PADGetDefaultButtonMappingForIndex(u32 index, PADButtonMapping* out /* [PAD_BUTTON_COUNT] */);
+/* First native button (or PAD_NATIVE_TRIGGER_*) held on any controller, -1 none. */
+s32 PADScanNativeInput(void);
 
 void PADSetVirtualStatus(u32 port, const PADStatus* status);
 void PADClearVirtualStatus(u32 port);

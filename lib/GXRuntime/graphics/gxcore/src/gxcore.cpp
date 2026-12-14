@@ -33,6 +33,7 @@ std::uint32_t g_watch_seen[kWatchMax] = {};
 unsigned g_watch_count = 0;
 std::uint32_t g_opt_alive_frame = 0;
 bool g_opt_pc_selected = false;
+unsigned g_opt_title_slot = 1;
 PauseOpt g_pause_opt;
 namespace {
 // PE pixel format (BP 0x43 bits 0-2): only RGBA6_Z24 (1) keeps alpha in the EFB (Dolphin
@@ -55,7 +56,9 @@ struct OptTex {
   float scale = 1.f;  // texels per texel of the low-resolution art (HD art: 4)
   std::uint32_t levels = 1;  // mip levels stored back to back in gx
 };
-OptTex g_opt_tex[4];
+// Slots 0-3: options PC hexagon. 4-7: unused. 8/9: main menu EXIT card (plain / selected).
+constexpr unsigned kOptSlots = 10;
+OptTex g_opt_tex[kOptSlots];
 // Hexagon layout: everything moves left so the third upper hexagon fits (game's 4:3 NDC).
 constexpr float kOptLayoutDx = -0.10f;
 
@@ -88,7 +91,7 @@ void append_gx_rgba8(std::vector<std::uint8_t>& gx, const std::uint8_t* rgba, st
 
 void set_opt_texture_scaled(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba,
                             float scale) {
-  if (slot >= 4u || rgba == nullptr || w == 0u || h == 0u)
+  if (slot >= kOptSlots || rgba == nullptr || w == 0u || h == 0u)
     return;
   OptTex t;
   t.w = (w + 3u) & ~3u;
@@ -99,7 +102,7 @@ void set_opt_texture_scaled(unsigned slot, std::uint32_t w, std::uint32_t h, con
   g_opt_tex[slot] = std::move(t);
 }
 void set_opt_texture_mipped(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) {
-  if (slot >= 4u || rgba == nullptr || w == 0u || h == 0u)
+  if (slot >= kOptSlots || rgba == nullptr || w == 0u || h == 0u)
     return;
   OptTex t;
   t.w = (w + 3u) & ~3u;
@@ -146,6 +149,15 @@ void set_opt_texture_mipped(unsigned slot, std::uint32_t w, std::uint32_t h, con
 }
 void set_opt_texture(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) {
   set_opt_texture_scaled(slot, w, h, rgba, 1.f);
+}
+void set_opt_texture_exact(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba) {
+  if (slot >= kOptSlots || rgba == nullptr || w == 0u || h == 0u)
+    return;
+  OptTex t;
+  t.w = w, t.h = h;  // GX tiles padded past the edge (append_gx_rgba8), as the game's own textures
+  t.gx.reserve(std::size_t((w + 3u) & ~3u) * ((h + 3u) & ~3u) * 4u);
+  append_gx_rgba8(t.gx, rgba, w, h);
+  g_opt_tex[slot] = std::move(t);
 }
 float g_perspective_min_width = 600.f;
 bool g_hud_widescreen = false;
@@ -219,6 +231,7 @@ unsigned g_texture_anisotropy = 8;
 TextureReplaceFn g_texture_replace = nullptr;
 HdTextCellsFn g_hd_text_cells = nullptr;
 HdFontAtlasFn g_hd_font_atlas = nullptr;
+HdFontCellsFn g_hd_font_cells = nullptr;
 TextureDrawScaleFn g_texture_draw_scale = nullptr;
 namespace {
 std::unordered_map<std::uint32_t, std::pair<float, float>> g_ui_draw_scales;
@@ -1584,12 +1597,8 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
     }
   }
 
-  // Lighting uniforms (S15): 8 XF lights + 4 material/ambient registers. Light
-  // words (gx_recomp.h): [3]=RGBA8 color, [4..6]=cosatt, [7..9]=distatt,
-  // [10..12]=pos, [13..15]=dir (f32 bit patterns). Lights are read only when a
-  // light is enabled (lit_valid); the material registers are read by any channel
-  // taking the full path (register material/ambient or lighting). Both are left
-  // zero otherwise — the WGSL for such a draw never references them.
+  // Lighting uniforms: 8 XF lights + material / ambient registers, read only when used.
+  // Notas: docs/notas_codigo.md#gxcore-lighting-uniforms
   auto unpack_rgba8 = [](std::uint32_t col, std::int32_t out[4]) {
     out[0] = static_cast<std::int32_t>((col >> 24) & 0xFFu);
     out[1] = static_cast<std::int32_t>((col >> 16) & 0xFFu);
@@ -1757,12 +1766,8 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
     *a = (rq - lq) / (rp - lp);
     *b = lq - *a * lp;
   };
-  // Full-screen 640x480 art (boot logos, drawn as a flat perspective plane) keeps its 4:3 size,
-  // centred, its edge columns continued to the window edges (see still_full below).
-  // FMV frames (512x512 RGBA8) are zoomed to fill the window with their aspect kept
-  // (a little is cropped top/bottom) instead of being stretched.
-  // A 4:3 video with side bars: 1 logical pixel wider per side, under the bars. Its edge column
-  // is otherwise only partly covered and shows the white EFB clear (1x: 853x480 target).
+  // Full-screen 640x480 art stays 4:3 with edges continued; FMV frames zoomed to fill (aspect kept).
+  // Notas: docs/notas_codigo.md#gxcore-full-screen-art-and-fmv
   constexpr float kMovieOverscan = 1.f + 2.f / 640.f;
   const bool still_tex = draw.texture.width == 640u && draw.texture.height == 480u;
   const bool picture_tex = (draw.texture.width == 512u || draw.texture.width == 1024u) &&
@@ -1770,6 +1775,11 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
   float yz = 1.f;
   if (draw.projection_type == 1u) { // orthographic
     plan.ui_2d = true;
+    {  // debug: SH_SKIP_TEX=ortho drops the orthographic draws
+      static const char* s_sk = std::getenv("SH_SKIP_TEX");
+      if (s_sk != nullptr && std::strcmp(s_sk, "ortho") == 0)
+        return skip("dbg");
+    }
     float oa = 1.f, ob = 0.f;
     static const char* s_ol = std::getenv("SH_ORTHO_LOG");
     if (s_ol != nullptr) {  // debug: ortho draws
@@ -1841,13 +1851,9 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
          draw.viewport[0] * 2.f >= g_perspective_min_width) &&
         bp_valid_[0x40] && (bp_regs_[0x40] & 0x11u) == 0x11u)
       ++g_world_draw_count;
-    // HUD in widescreen: this game draws its HUD and menus in perspective on a flat plane
-    // close to the camera (all vertices at one view z, z func ALWAYS): mapped like 2D above.
-    // With g_hud_widescreen (in levels), elements in the left/right third that do not touch
-    // an edge are anchored to the window edges instead of the 4:3 area.
-    // Text sheet glyphs (C4/C8 square 256/512) on one flat plane close to the camera: the subtitles
-    // of the in-engine cutscenes and the hints use z LEQUAL (the HUD path below needs ALWAYS) and were
-    // blended as 3D by frame interpolation, their letters jumbled in the in-between images (#96).
+    // Widescreen HUD (flat perspective plane, z ALWAYS) mapped like 2D; side elements anchored to the
+    // edges in levels. Text sheets on a flat plane (LEQUAL) too (#96).
+    // Notas: docs/notas_codigo.md#gxcore-widescreen-hud
     if ((draw.texture.format == 8u || draw.texture.format == 9u) && draw.texture.width == draw.texture.height &&
         (draw.texture.width == 256u || draw.texture.width == 512u) && plan.vertex_count <= 64u) {
       float z0 = 1e9f, z1 = -1e9f;
@@ -1896,20 +1902,29 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
       }
       const bool hud = vz_min <= vz_max && vz_max - vz_min < 1e-3f && vz_max > -16.f;
       plan.ui_2d = hud;
-      // Debug: SH_WIDE_LOG=<from_s>,<to_s> logs HUD draws in that time window to wide_log.txt.
+      {  // debug: SH_SKIP_TEX=hud | nh | <texture address, hex> drops those draws (find a HUD piece)
+        static const char* s_sk = std::getenv("SH_SKIP_TEX");
+        if (s_sk != nullptr && ((hud && std::strcmp(s_sk, "hud") == 0) || (!hud && std::strcmp(s_sk, "nh") == 0) ||
+                                std::strtoul(s_sk, nullptr, 16) == draw.texture.address))
+          return skip("dbg");
+      }
+      // Debug: SH_WIDE_LOG=<from_s>,<to_s> logs the z ALWAYS draws, HUD (H) and others (NH), in that
+      // time window to wide_log.txt.
       static const char* s_wl = std::getenv("SH_WIDE_LOG");
-      if (s_wl != nullptr && hud) {
+      if (s_wl != nullptr) {
         static const auto t0 = std::chrono::steady_clock::now();
         static double from = std::atof(s_wl), to = std::strchr(s_wl, ',') ? std::atof(std::strchr(s_wl, ',') + 1) : 1e9;
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (t >= from && t <= to) {
           static FILE* wf = std::fopen("wide_log.txt", "w");
           if (wf) {
-            std::fprintf(wf, "t=%.3f tex=%08X %ux%u f%u wrap=%X prim=%02X verts=%u x[%.3f,%.3f] y[%.3f,%.3f] z=%.3f at=%06X cm0=%04X m0=%X\n", t,
-                         draw.texture.address, draw.texture.width, draw.texture.height, draw.texture.format,
+            std::fprintf(wf, "%s t=%.3f tex=%08X %ux%u f%u wrap=%X prim=%02X verts=%u x[%.3f,%.3f] y[%.3f,%.3f] z=%.3f dz=%.5f at=%06X cm0=%04X m0=%X\n",
+                         hud ? "H " : "NH", t, draw.texture.address, draw.texture.width, draw.texture.height, draw.texture.format,
                          plan.tex_mode0 & 0xFu, draw.primitive & 0xF8u, plan.vertex_count, ndc_min, ndc_max, ndcy_min, ndcy_max, vz_max,
+                         vz_max - vz_min,
                          bp_valid_[0xF3] ? bp_regs_[0xF3] & 0xFFFFFFu : 0xFFFFFFu,
                          bp_valid_[0x41] ? bp_regs_[0x41] & 0xFFFFu : 0u, plan.tex_mode0 & 0xFFu);
+            std::fflush(wf);
           }
         }
       }
@@ -1927,6 +1942,13 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
         // window; no zoom / crop any more.
         const bool movie_box = movie_full && g_movie_pillarbox;
         const bool movie_stretch = movie_full && !g_movie_pillarbox;
+        // Audio Room playback screen (advertiseD ADV_AUDIO): above and below the song band a white
+        // line with slanted tiles (642x42 C8 art) scrolls sideways, drawn as two quads 640 texels
+        // apart (one 4:3 screen width, 2 texels overlap): enough for 4:3 only.
+        const bool band_art = draw.texture.width == 642u && draw.texture.height == 42u &&
+                              draw.texture.format == 9u && plan.vertex_count == 4u && plan.indices.size() == 6u &&
+                              std::fabs((ndc_max - ndc_min) * 640.f / 642.f - 2.f) < 0.01f;
+        bool band_fill = false;
         const float center = 0.5f * (ndc_min + ndc_max);
         // Title screen: its backdrop (1024x512 CMPR, wider than the 4:3 area) comes first in each
         // of its frames. The big character art below is only for that screen: the main menu's
@@ -1937,13 +1959,8 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
             touch_l && touch_r)
           s_title_frame = g_hud_frame;
         const bool title_screen = s_title_frame != ~0u && g_hud_frame - s_title_frame <= 1u;
-        // In levels (and their loading screen) side elements are anchored to the window
-        // edge without stretching, also panels touching one edge (loading screen side panels
-        // with zigzag borders, team emblems on them).
-        // Stage loading screen (a stage is active but no 3D world has been drawn lately): its
-        // layout stays 4:3 and centred (animated team emblems, zigzag panels, band tiles);
-        // panels touching one edge are continued to the window edge with their outermost
-        // texel column instead of being stretched or shifted.
+        // Levels: side elements anchored without stretching; stage loading screen stays 4:3, edges continued.
+        // Notas: docs/notas_codigo.md#gxcore-loading-screen-layout
         static std::uint32_t s_world_seen = 0;
         static auto s_world_time = std::chrono::steady_clock::now();
         const auto hud_now = std::chrono::steady_clock::now();
@@ -1973,6 +1990,26 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
         // on the same rows. A line reaching the middle third stays centred as a whole instead
         // of its side glyphs being anchored to the window edges (extents from the last frame).
         bool text_line = false;
+        // HUD elements anchored to a window edge (this and the previous frame): a piece drawn over
+        // one of them (Tails' flight gauge, quarter discs turning inside his ring) follows it.
+        struct AnchorRect {
+          float x0, x1, y0, y1;
+        };
+        static std::vector<AnchorRect> s_anchor_prev, s_anchor_cur;
+        static std::uint32_t s_anchor_frame = ~0u;
+        if (s_anchor_frame != g_hud_frame) {
+          s_anchor_prev.swap(s_anchor_cur);
+          s_anchor_cur.clear();
+          s_anchor_frame = g_hud_frame;
+        }
+        const float center_y = 0.5f * (ndcy_min + ndcy_max);
+        const auto over_anchor = [&]() {
+          for (const auto* v : {&s_anchor_prev, &s_anchor_cur})
+            for (const AnchorRect& r : *v)
+              if (center > r.x0 && center < r.x1 && center_y > r.y0 && center_y < r.y1)
+                return true;
+          return false;
+        };
         if (g_hud_widescreen && !touches) {
           struct RowExt {
             float lo, hi;
@@ -2004,6 +2041,14 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
           // first frames of a line (and every frame while it animates in), which split it apart.
           if (draw.texture.format == 9u && draw.texture.width == draw.texture.height &&
               (draw.texture.width == 512u || draw.texture.width == 256u))
+            text_line = true;
+          // Titles across the middle of the screen (boss names, issue #24): one texture per letter,
+          // each zooming in around its place, the line growing letter by letter. The row history
+          // misses them (the line reaches the middle third late, an animating letter never has the
+          // same extents twice) and their side letters and effects were anchored to the window
+          // edges, then jumped. HUD anchored to the sides stays in the top and bottom bands.
+          if (std::fabs(ndcy_min + ndcy_max) < 0.5f && ndcy_max - ndcy_min < 0.8f && ndc_max - ndc_min < 0.8f &&
+              !over_anchor())
             text_line = true;
         }
         // Results screen (MISSION CLEAR): big translucent panels on both halves of the 4:3 area.
@@ -2048,6 +2093,9 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
           xs *= kMovieOverscan;  // boot logos: always 4:3, edge column under the bars
         } else if (g_menu_4x3) {
           // menus in 4:3 (option menus_4_3): uniform, centred, under the side bars
+        } else if (band_art) {
+          // Audio Room scrolling band: uniform, centred; continued to the window edges below
+          band_fill = true;
         } else if (loading_screen && touch_l != touch_r) {
           edge_fill = touch_l ? -1 : 1;  // uniform mapping (xs, no shift) + edge strip below
         } else if (loading_screen && !touches) {
@@ -2096,11 +2144,92 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
         } else if (g_hud_widescreen && !touches && (center < -0.3f || center > 0.3f)) {
           const float edge = g_hud_area > 0.f ? std::min(1.f, xs * g_hud_area * 0.75f) : 1.f;
           x_shift = center < 0.f ? -(edge - xs) : edge - xs;
+          if (s_anchor_cur.size() < 256u)
+            s_anchor_cur.push_back({ndc_min, ndc_max, ndcy_min, ndcy_max});
         } else {
           float a = xs, b = 0.f;
           wide_2d_map(xs, ndc_min, ndc_max, &a, &b);
           xs = a;
           x_shift = b;  // projection below gives ndc' = xs * ndc + x_shift
+        }
+        // Scrolling band: copies one period apart continue the pattern to the window edges, each
+        // place of the row drawn once per frame (a game quad landing on a copy is collapsed). Only
+        // while the band loops (two quads on its row) or rests on the 4:3 area; sliding in or out
+        // it stays as the game draws it.
+        if (band_fill && plan.vertices.size() == 4u * kVertexFloats) {
+          struct BandRow {
+            std::uint64_t key;
+            std::uint32_t frame, count, prev_count, drawn;  // drawn: bit n + 15 = place ref + n * period
+            float ref;
+            bool filled;
+          };
+          static std::vector<BandRow> s_band_rows;
+          const auto q = [](float v) { return std::uint64_t(std::uint16_t(std::lround(v * 1000.f))); };
+          const std::uint64_t key = q(ndcy_min) | q(ndcy_max) << 16 | std::uint64_t(draw.texture.address) << 32;
+          BandRow* r = nullptr;
+          for (BandRow& b : s_band_rows)
+            if (b.key == key)
+              r = &b;
+          if (r == nullptr) {
+            if (s_band_rows.size() >= 64u)
+              s_band_rows.clear();
+            r = &s_band_rows.emplace_back(BandRow{key, ~0u, 0u, 0u, 0u, 0.f, false});
+          }
+          if (r->frame != g_hud_frame) {
+            r->prev_count = r->frame == g_hud_frame - 1u ? r->count : 0u;
+            r->frame = g_hud_frame;
+            r->count = r->drawn = 0u;
+            r->ref = ndc_min;
+            r->filled = false;
+          }
+          ++r->count;
+          const float w = ndc_max - ndc_min, period = w * 640.f / 642.f;
+          const float rel = (ndc_min - r->ref) / period;
+          const long n = std::lround(rel);
+          const bool on = std::fabs(rel - float(n)) * period < 0.01f && n >= -15 && n <= 16;
+          std::vector<float>& vb = plan.vertices;
+          const bool taken = on && (r->drawn & (1u << (n + 15))) != 0u;
+          if (taken) {
+            for (std::uint32_t v = 1; v < 4u; ++v)  // zero area: this place already has a copy
+              vb[v * kVertexFloats] = vb[0];
+          } else if (on) {
+            r->drawn |= 1u << (n + 15);
+          }
+          const bool rest = std::fabs(ndc_min + 1.f) < 0.003f;
+          if (on && !taken && !r->filled && (r->prev_count >= 2u || r->count >= 2u || rest)) {
+            r->filled = true;
+            // Model x step per NDC step (flat plane without rotation: x maps to screen x only).
+            std::uint32_t row = 0;
+            std::memcpy(&row, &vb[3], sizeof row);
+            const float* m0 = row <= 60u ? c.transformmatrices[row] : nullptr;
+            const float* m1 = row <= 60u ? c.transformmatrices[row + 1u] : nullptr;
+            const float* m2 = row <= 60u ? c.transformmatrices[row + 2u] : nullptr;
+            const float pz = m2 != nullptr ? m2[0] * vb[0] + m2[1] * vb[1] + m2[2] * vb[2] + m2[3] : 0.f;
+            if (m0 != nullptr && std::fabs(m0[0]) > 1e-6f && std::fabs(pr[0]) > 1e-6f && pz < -1e-6f &&
+                std::fabs(m1[0]) < 1e-4f * std::fabs(m0[0]) && std::fabs(m2[0]) < 1e-4f * std::fabs(m0[0])) {
+              const float dx_per_ndc = -pz / (pr[0] * m0[0]);
+              const float lim = 1.f / xs;  // window edge in the game's NDC (uniform mapping)
+              const std::uint16_t i_src[6] = {plan.indices[0], plan.indices[1], plan.indices[2],
+                                              plan.indices[3], plan.indices[4], plan.indices[5]};
+              for (long k = -15; k <= 16; ++k) {
+                const float lo = r->ref + float(k) * period;
+                if ((r->drawn & (1u << (k + 15))) != 0u || lo + w <= -lim || lo >= lim)
+                  continue;
+                r->drawn |= 1u << (k + 15);
+                const float dx = (lo - ndc_min) * dx_per_ndc;
+                const std::uint32_t base = plan.vertex_count;
+                vb.resize((base + 4u) * kVertexFloats);
+                for (std::uint32_t v = 0; v < 4u; ++v) {
+                  float* d = &vb[(base + v) * kVertexFloats];
+                  std::copy_n(&vb[v * kVertexFloats], kVertexFloats, d);
+                  d[0] += dx;
+                }
+                for (std::uint16_t i : i_src)
+                  plan.indices.push_back(static_cast<std::uint16_t>(i + base));
+                plan.vertex_count = base + 4u;
+              }
+            }
+          }
         }
       }
       // Options screen: hexagons (and the icons on them) laid out 3+3; roles for the PC
@@ -2268,6 +2397,11 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
     c.projection[2][2] = pr[4];
     c.projection[2][3] = pr[5];
     c.projection[3][2] = -1.f;
+    // XF 0x104E (reserved): the runtime's depth bias for these draws (sh::GxDepthBias, float bits,
+    // 0 = none). z += bias * z_eye keeps it a constant NDC offset (w = -z_eye); negative = closer.
+    if (const std::uint32_t xr = 0x104Eu - 0x1018u;
+        (draw.xf_reg_mask & (1ull << xr)) != 0u && draw.xf_regs[xr] != 0u)
+      c.projection[2][2] += std::bit_cast<float>(draw.xf_regs[xr]);
   }
   if (g_prof_on) {
     const std::uint64_t t = prof_now();
@@ -2296,10 +2430,18 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
       row = bits(mat_idx_b, 6, 6 * (i - 4u));
       row_known = true;
     }
+    // An ST texgen (projection 0) reads only two rows: games load those as a 2x4 matrix
+    // (GXLoadTexMtxImm GX_MTX2x4, 8 words), so the third row may never have been written.
+    // Requiring it turned Sonic's shine matrix at the start of Ocean Palace into the identity
+    // (faint, patchy shine until the game loaded a 3x4 there).
     float rows[3][4];
     bool resolved = row_known;
-    for (std::uint32_t k = 0; k < 3u; ++k)
-      resolved = load_matrix_row(draw, row + k, rows[k]) && resolved;
+    const std::uint32_t used_rows = key.tex_gens[i].projection != 0u ? 3u : 2u;
+    for (std::uint32_t k = 0; k < 3u; ++k) {
+      const bool ok = load_matrix_row(draw, row + k, rows[k]);
+      if (k < used_rows)
+        resolved = ok && resolved;
+    }
     if (!resolved) {
       // Never-written matrix memory: pass raw ST through (identity) and
       // count it loudly instead of collapsing every UV to zero.
@@ -2671,13 +2813,8 @@ bool GxCoreState::build_draw_plan_into(DrawPlan& plan, const ar::ConsumedDraw& d
     }
   }
 
-  // Cached N/B/T fallback (Dolphin VertexLoaderManager normal_cache /
-  // ConstantManager cached_normal). Expose the incoming cross-draw cache in the
-  // uniform so a draw whose format omits an attribute reads the last-decoded
-  // vertex's value instead of a zero input (normalize(0) = NaN). Then, if THIS
-  // draw carried the attribute, advance the cache to its LAST vertex's raw
-  // object-space value (Dolphin writes the cache on the loader's m_remaining==0
-  // vertex). N/B/T are appended in the fixed vertex layout at these float slots.
+  // Cached N/B/T (as Dolphin): a draw lacking them reads the last decoded vertex's values.
+  // Notas: docs/notas_codigo.md#gxcore-cached-normals
   if (cached != nullptr) {
     // Only where the shader reads them (gxcore_shader: vsc.cached_* replaces a missing input):
     // a draw carrying the attribute keeps zeros, so consecutive draws of one model have equal
@@ -2981,15 +3118,16 @@ void opt_emit(DrawPlan& plan, void (*observer)(const DrawPlan&, void*), void* us
       // accents) keep a texel more below their words than the 34-tall ones: lift that texel.
       opt_move(plan, 0.f, plan.opt_h / 36.f);
     }
-    if (g_opt_pc_selected && plan.opt_w > 0.f && g_opt_tex[1].h != 0u) {
-      const OptTex& t = g_opt_tex[1];
+    if (const unsigned ts = g_opt_title_slot < kOptSlots && g_opt_tex[g_opt_title_slot].h != 0u ? g_opt_title_slot : 1u;
+        g_opt_pc_selected && plan.opt_w > 0.f && g_opt_tex[ts].h != 0u) {
+      const OptTex& t = g_opt_tex[ts];
       // Same texel scale as the game's title (our title is built from the game's own title
       // art): scale from the left edge and the top edge.
       const float ow = plan.tex_width != 0u ? float(plan.tex_width) : float(t.w);
       const float oh = plan.tex_height != 0u ? float(plan.tex_height) : float(t.h);
       const float a = float(t.w) / t.scale / ow, L = plan.opt_left;
       const float b = float(t.h) / t.scale / oh, T = plan.opt_cy + 0.5f * plan.opt_h;
-      if (opt_set_custom(plan, 1u)) {
+      if (opt_set_custom(plan, ts)) {
         plan.constants.projection[0][0] *= a;
         plan.constants.projection[0][2] = plan.constants.projection[0][2] * a - (1.f - a) * L;
         plan.constants.projection[1][1] *= b;

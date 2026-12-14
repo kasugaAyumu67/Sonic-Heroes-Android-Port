@@ -4,8 +4,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
+#include "native_menu.h"
+#include "ppc_recomp_shared.h"
 #include "runtime.h"
+
+extern "C" void aurora_quitdlg_set_query(int (*query)());       // pc_menu_quit.inc
+extern "C" void aurora_quitdlg_set_east_query(int (*query)());  // pc_menu_quit.inc
 
 namespace sh {
 namespace {
@@ -18,6 +24,8 @@ struct Task {
     uint32_t obj = 0;  // the live task (0 none)
 };
 Task g_tasks[] = {{"ADV_TITLE"}, {"ADV_FILESELECT"}, {"ADV_MAINMENU"}};
+// g_tasks: guest thread (SkipIntroFrame) and render thread (TitleQuitPhase, on a Back press).
+std::mutex g_tasksMutex;
 
 uint32_t FindString(const char* s) {
     const size_t n = std::strlen(s) + 1;
@@ -88,10 +96,22 @@ bool Wanted() {
 
 // Title task (ADV_TITLE): +0x28 mode / +0x2C next mode (5 logos, 6 PRESS START, 3/2 leaving),
 // +0x80 = 1 once START is accepted.
-void DriveTitle(const Task& t) {
+// The game starts the title theme as the logos' timeline ends: skipped logos need it started here.
+void StartTitleTheme(PPCContext& ctx, uint8_t* base) {
+    const uint32_t sng = g_rel_sec[1][6] + 0x250u;  // ADV_TITLE's "SNG_TITLE2.ADX"
+    if (!menu::IsRam(sng) || std::memcmp(base + sng, "SNG_TITLE2.ADX", 15) != 0)
+        return;
+    PPCContext sub = ctx;
+    menu::GuestFrame f(sub);
+    sub.r[3] = sng;
+    sub_800CCC6C(sub, base);  // PlayBGM(adx)
+}
+
+void DriveTitle(const Task& t, PPCContext& ctx, uint8_t* base) {
     const uint32_t mode = Read32(t.obj + 0x28), next = Read32(t.obj + 0x2C);
     if (mode == 5 && next == 5) {
         Write32(t.obj + 0x2C, 6);  // logos over: what the game does when their timeline ends
+        StartTitleTheme(ctx, base);
         Log("skip_intro: logos skipped");
         if (!g_full)
             g_done = true;  // "Saltar logos": the player takes it from PRESS START
@@ -161,8 +181,36 @@ void DriveFileSelect(const Task& t) {
 
 uint16_t SkipIntroButtons() { return g_buttons; }
 
-void SkipIntroFrame() {
+// Back-to-quit dialog (aurora pc_menu_quit.inc asks on a Back press, render thread): 1 the title
+// (boot logos, PRESS START), 2 an attract demo (a stage with the MODESWITCH demo flag 0x18), 0
+// anywhere else. The title task must be in mode 5 / 6 with START not taken (+0x80) and no file
+// select / main menu task alive (a freed title task keeps its last mode 2 / 3 or +0x80 = 1).
+int TitleQuitPhase() {
+    const uint32_t ms = Read32(kModeSwitchPtr);
+    if (ms < kMem1 || ms + 0x40u >= kMem1 + kMem1Size)
+        return 0;
+    if (StageLoaded())
+        return g_base[ms + 0x18u] != 0 ? 2 : 0;
+    if (MovieLoaded())
+        return 0;
+    std::lock_guard lk{g_tasksMutex};
+    Track(0, 1);  // a missing task: one MEM1 pass (~3 ms), only on the press
+    const uint32_t t = g_tasks[0].obj;
+    if (t == 0 || g_tasks[1].obj != 0 || g_tasks[2].obj != 0)
+        return 0;
+    const uint32_t mode = Read32(t + 0x28), next = Read32(t + 0x2C);
+    return (mode == 5 || mode == 6) && next == mode && Read32(t + 0x80) == 0 ? 1 : 0;
+}
+
+void SkipIntroFrame(PPCContext& ctx, uint8_t* base) {
     static const bool log = std::getenv("SH_TITLE_LOG") != nullptr;
+    static const bool registered = (aurora_quitdlg_set_query(&TitleQuitPhase),
+                                    aurora_quitdlg_set_east_query([]() -> int {
+                                        // port 0 may be the keyboard alone (coop.cpp): then player 2's pad
+                                        return MenuEastIsBackForPort(0) || MenuEastIsBackForPort(1) ? 1 : 0;
+                                    }),
+                                    true);
+    (void)registered;
     g_buttons = 0;
     static const bool wanted = Wanted();  // decided at boot: turning the option on later does nothing
     const bool drive = !g_done && wanted;
@@ -170,6 +218,7 @@ void SkipIntroFrame() {
         return;
     static unsigned frame = 0;
     ++frame;
+    std::lock_guard lk{g_tasksMutex};
     if (StageLoaded() || MovieLoaded()) {  // past the title (a video: debug player, story)
         g_done = true;
         return;
@@ -182,7 +231,7 @@ void SkipIntroFrame() {
         } else if (g_tasks[1].obj != 0) {
             DriveFileSelect(g_tasks[1]);
         } else if (g_tasks[0].obj != 0) {
-            DriveTitle(g_tasks[0]);
+            DriveTitle(g_tasks[0], ctx, base);
         }
         if (frame > 60 * 60)
             g_done = true;  // safety: never drive past the first minute

@@ -105,7 +105,7 @@ uint32_t ConnectedMask(const DolPadState pads[4]) {
 
 // Test automation: SH_AUTOINPUT="13:S;15:S;19:A;24:A,R" presses pad-1 buttons at the given
 // seconds after launch for ~150 ms (A B X Y S=start Z L R U D <=left >=right), no host input needed.
-// SH_AUTOINPUT2: same for pad 2 (only while port 2 has a controller, e.g. keyboard_player = 2).
+// SH_AUTOINPUT2: same for pad 2 (only while port 2 has a device: with SH_AUTOINPUT, the keyboard).
 uint16_t AutoInputButtons(int port = 0) {
     struct Step {
         double t;
@@ -154,9 +154,11 @@ uint16_t AutoInputButtons(int port = 0) {
     if (steps.empty())
         return 0;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // SH_AUTOINPUT_MS: press length (default 150 ms; shorter for fast repeated presses).
+    static const double press = std::getenv("SH_AUTOINPUT_MS") ? std::atof(std::getenv("SH_AUTOINPUT_MS")) / 1000.0 : 0.15;
     uint16_t b = 0;
     for (const Step& s : steps)
-        if (now >= s.t && now < s.t + 0.15)
+        if (now >= s.t && now < s.t + press)
             b |= s.buttons;
     return b;
 }
@@ -207,30 +209,30 @@ static bool AutoStick(int& x, int& y, int& cx, int& cy, int port = 0) {
 // Ports with a controller, from the last latch (SiTransfer answers type queries from it: no extra
 // host pad read per SI command).
 static uint32_t g_connected_mask = 1u;
-// Ports whose SI input buffer holds this retrace's latch. The real SI polls twice per field
-// (SIPOLL Y = 2), so a second PADRead later in the frame finds fresh data (RDST). In 2P the game
-// (30 FPS) calls PADRead twice ~1 ms apart: on the GC the slow CPU spaced them past the next poll;
-// here the second one found RDST clear -> PAD_ERR_TRANSFER with zeroed buttons, and every held
-// button turned into a new press each frame (jump repeating). A status read re-arms RDST for a
-// latched port whose data the game already took (same data, as a poll in between would give).
+// SI latch: a second PADRead in the same retrace gets the same data (2P held buttons, no repeats).
+// Notas: docs/notas_codigo.md#devices-si-latch
+static std::atomic<uint16_t> g_host_pad_buttons[4]{};  // pads' own buttons this retrace (HostPadButtons)
 static uint32_t g_si_latched = 0;
-// SH_PAD_TRACE=1: logs the game's PADStatus (button/err of ports 1-2, DOL 0x8029C1D4) when it
-// changes, and how many times the game read each port's SI buffer since the last retrace.
+// SH_PAD_TRACE=1: logs the game's PADStatus (button/err of ports 1-2, DOL 0x8029C1D4; port 1's sticks
+// after the game's PADClamp) when it changes, and how many times the game read each port's SI buffer
+// since the last retrace.
 static uint32_t g_si_reads[4] = {};
 static void PadTrace() {
     static const bool on = std::getenv("SH_PAD_TRACE") != nullptr;
     if (!on || g_base == nullptr)
         return;
-    static uint32_t last[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}, last_reads = 0xFFFFFFFFu;
+    static uint32_t last[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}, last_reads = 0xFFFFFFFFu, last_sticks = 0xFFFFFFFFu;
     const uint8_t* st = g_base + 0x8029C1D4u;
+    const uint32_t sticks = (uint32_t)st[2] << 24 | (uint32_t)st[3] << 16 | (uint32_t)st[4] << 8 | st[5];
     uint32_t cur[2];
     for (int ch = 0; ch < 2; ch++)
         cur[ch] = (uint32_t)st[ch * 12] << 24 | (uint32_t)st[ch * 12 + 1] << 16 | st[ch * 12 + 10];
     const uint32_t reads = g_si_reads[0] | g_si_reads[1] << 8 | g_connected_mask << 16;
-    if (cur[0] != last[0] || cur[1] != last[1] || reads != last_reads)
-        Log("padtrace: p1 btn %04X err %d | p2 btn %04X err %d | si reads %u/%u conn %X", cur[0] >> 16,
-            (int)(int8_t)cur[0], cur[1] >> 16, (int)(int8_t)cur[1], g_si_reads[0], g_si_reads[1], g_connected_mask);
-    last[0] = cur[0]; last[1] = cur[1]; last_reads = reads;
+    if (cur[0] != last[0] || cur[1] != last[1] || reads != last_reads || sticks != last_sticks)
+        Log("padtrace: p1 btn %04X err %d stick %d %d c %d %d | p2 btn %04X err %d | si reads %u/%u conn %X",
+            cur[0] >> 16, (int)(int8_t)cur[0], (int)(int8_t)st[2], (int)(int8_t)st[3], (int)(int8_t)st[4],
+            (int)(int8_t)st[5], cur[1] >> 16, (int)(int8_t)cur[1], g_si_reads[0], g_si_reads[1], g_connected_mask);
+    last[0] = cur[0]; last[1] = cur[1]; last_reads = reads; last_sticks = sticks;
     g_si_reads[0] = g_si_reads[1] = g_si_reads[2] = g_si_reads[3] = 0;
 }
 
@@ -239,9 +241,15 @@ void SiLatchPads() {
     DolPadState pads[4] = {};
     uint32_t connected = 1u;
     if (dol_platform_available()) {
-        ApplyKeyboardPlayer();
+        ApplyPlayerDevices();
+        StickOptionsBefore();  // Controles: stick dead zones (aurora applies them)
         dol_platform_pad_read(pads);
         connected = ConnectedMask(pads);
+        for (uint32_t ch = 0; ch < 4; ch++)
+            g_host_pad_buttons[ch].store(pads[ch].button, std::memory_order_relaxed);
+    } else {
+        for (uint32_t ch = 0; ch < 4; ch++)
+            g_host_pad_buttons[ch].store(0u, std::memory_order_relaxed);
     }
     g_connected_mask = connected;
     g_si_latched = 0;
@@ -249,17 +257,27 @@ void SiLatchPads() {
     if (connected & 2u) {
         pads[1].button |= AutoInputButtons(1);
         if (int sx = 0, sy = 0, cx = 0, cy = 0; AutoStick(sx, sy, cx, cy, 1)) {
+            StickScripted(sx, sy, false);  // a scripted analog stick gets the Controles dead zone
             pads[1].stick_x = static_cast<decltype(pads[1].stick_x)>(sx);
             pads[1].stick_y = static_cast<decltype(pads[1].stick_y)>(sy);
         }
     }
     if (int sx = 0, sy = 0, cx = 0, cy = 0; AutoStick(sx, sy, cx, cy)) {
+        StickScripted(sx, sy, false);
         pads[0].stick_x = static_cast<decltype(pads[0].stick_x)>(sx);
         pads[0].stick_y = static_cast<decltype(pads[0].stick_y)>(sy);
         if (cx != 0 || cy != 0) {
+            StickScripted(cx, cy, true);
             pads[0].substick_x = static_cast<decltype(pads[0].substick_x)>(cx);
             pads[0].substick_y = static_cast<decltype(pads[0].substick_y)>(cy);
         }
+    }
+    // Controles: camera inversion, every port's C stick (after the tests' SH_AUTOSTICK).
+    for (DolPadState& p : pads) {
+        int cx = p.substick_x, cy = p.substick_y;
+        CameraInvert(cx, cy);
+        p.substick_x = static_cast<decltype(p.substick_x)>(cx);
+        p.substick_y = static_cast<decltype(p.substick_y)>(cy);
     }
     for (uint32_t ch = 0; ch < 4; ch++) {
         if (!(g_si_poll & (0x80u >> ch)))
@@ -270,7 +288,12 @@ void SiLatchPads() {
             continue;
         }
         const DolPadState& p = pads[ch];
-        const uint32_t buttons = (p.button & 0x1F7Fu);
+        uint32_t buttons = (p.button & 0x1F7Fu);
+        if (!StageLoaded() && MenuEastIsBackForPort(ch)) {
+            const uint32_t b = buttons & 0x0200u;
+            const uint32_t x = buttons & 0x0400u;
+            buttons = (buttons & ~0x0600u) | (x >> 1) | (b << 1);
+        }
         g_si_in_h[ch] = (buttons << 16) | 0x00800000u | ((uint32_t)(uint8_t)(p.stick_x + 128) << 8) |
                         (uint8_t)(p.stick_y + 128);
         g_si_in_l[ch] = ((uint32_t)(uint8_t)(p.substick_x + 128) << 24) |
@@ -572,7 +595,10 @@ void CardTransferByte(ExiChannel& c, bool write, uint8_t* byte) {
 void CardDeselect(ExiChannel& c) {
     if (c.bytes == 0)
         return;
-    if (g_card_cmd[0] != 0x52 && g_card_cmd[0] != 0x83 && g_card_cmd[0] != 0xF2)
+    // SH_CARD_LOG=1: every command but read/status/write. Off by default: a save sent ~250 lines,
+    // each one flushed to the log file, during the autosave.
+    static const bool s_card_log = std::getenv("SH_CARD_LOG") != nullptr;
+    if (s_card_log && g_card_cmd[0] != 0x52 && g_card_cmd[0] != 0x83 && g_card_cmd[0] != 0xF2)
         Log("card cmd %02X %02X %02X (%u bytes)", g_card_cmd[0], g_card_cmd[1], g_card_cmd[2], c.bytes);
     bool done_irq = false;
     switch (g_card_cmd[0]) {
@@ -801,6 +827,10 @@ uint32_t ViCurrentLineRegs(uint64_t now) {
 
 }  // namespace
 
+uint16_t HostPadButtons(uint32_t port) {
+    return port < 4u ? g_host_pad_buttons[port].load(std::memory_order_relaxed) : 0u;
+}
+
 void SetMemoryCardPath(const std::filesystem::path& path) { g_card_path = path; }
 
 void MemoryCardFlush() {
@@ -953,9 +983,18 @@ void SignalPeToken(uint16_t token) {
     RaiseIrq();
 }
 
-// Tags the following draws as playable-character ones: XF 0x104F (reserved, unused by GX, inside the
-// register window the renderer snapshots per draw) = 1 / 0. Only into the live FIFO, never into a
-// display list being built.
+// XF 0x104F = playable-character draws; XF 0x104E = depth bias (float bits). Live FIFO only.
+// Notas: docs/notas_codigo.md#devices-xf-tags
+void GxDepthBias(float ndc) {
+    if (!FifoLinked())
+        return;
+    uint32_t bits;
+    std::memcpy(&bits, &ndc, 4);
+    GatherWrite(0x10, 1);
+    GatherWrite(0x104Eu, 4);
+    GatherWrite(bits, 4);
+}
+
 void GxTagPlayer(bool on) {
     if (!FifoLinked())
         return;

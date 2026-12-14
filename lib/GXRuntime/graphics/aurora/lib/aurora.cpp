@@ -1,4 +1,4 @@
-﻿#include <aurora/aurora.h>
+#include <aurora/aurora.h>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
@@ -40,6 +40,10 @@
 #include "pc_menu.hpp"
 static const AuroraRecompMenu* g_recompMenu = nullptr;
 extern "C" void aurora_set_recomp_menu(const AuroraRecompMenu* menu) { g_recompMenu = menu; }
+// Drop profiler (runtime perf.cpp): every present to the screen, from the thread that submits it.
+extern "C" {
+void (*aurora_present_perf_hook)(double submit_ms, double present_ms, double gpu_ms) = nullptr;
+}
 
 namespace aurora {
 
@@ -297,6 +301,11 @@ char g_gameName[4];
 
 namespace {
 Module Log("aurora");
+// The menu runs where frames are drawn: with frame interpolation that is the present thread, and a
+// window call from there would wait on the window thread. Off the window thread a full screen change
+// is applied at its next event poll (update).
+std::thread::id g_windowThread;
+std::atomic<int> g_fullscreenReq{-1};
 
 #ifdef AURORA_ENABLE_GX
 // GPU
@@ -360,8 +369,16 @@ float g_sideBars = 0.f;  // black bars, fraction of the window width per side (v
 // g_sideBars comes from the game thread a few frames late (white EFB clear beside the first logo
 // frames when the logos come back from the main menu).
 const volatile std::uint32_t* g_logoCounter = nullptr;
+// Frame interpolation (aurora_light_present): an in-between present skips the ImGui frame when the
+// last one drew nothing (menu closed, no counter or bars). Its new_frame (SDL window and mouse queries
+// from this thread) and render cost about 0.2 ms a present on slow cores, 3 of every 4 presents at
+// 240. Keys still reach ImGui at the next game frame's first present (1/60 s). SH_IMGUI_EVERY=1: off.
+bool g_lightPresent = false;
+bool g_imguiSkipped = false;
+int g_imguiLastVerts = -1;
 
 AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexcept {
+  g_windowThread = std::this_thread::get_id();
   g_config = config;
   Log.info("Aurora initializing");
   log_system_information();
@@ -499,6 +516,8 @@ const AuroraEvent* update() noexcept {
     g_initialFrame = false;
     input::initialize();
   }
+  if (const int req = g_fullscreenReq.exchange(-1); req >= 0 && window::get_fullscreen() != (req != 0))
+    window::set_fullscreen(req != 0);
   return window::poll_events();
 }
 
@@ -521,6 +540,9 @@ bool begin_frame() noexcept {
     }
   }
 
+  static const bool s_imguiEvery = std::getenv("SH_IMGUI_EVERY") != nullptr;
+  g_imguiSkipped = g_lightPresent && !s_imguiEvery && g_imguiLastVerts == 0 && g_sideBars <= 0.f && !g_fpsOverlay;
+  if (!g_imguiSkipped) {
   imgui::new_frame(window::get_window_size());
   if (g_sideBars > 0.f) {
     // Side bars of a 4:3 video in a wider window (the EFB clear there is not black).
@@ -551,6 +573,7 @@ bool begin_frame() noexcept {
     // (No startup hint: the user asked for the corner text about options / F11 to go.)
     pcmenu::draw(g_recompMenu);
   }
+  }
   if (!gfx::begin_frame()) {
     return false;
   }
@@ -563,7 +586,7 @@ void end_frame() noexcept {
 #ifdef AURORA_ENABLE_GX
   gx::fifo::drain();
   gfx::finish();
-  if (g_logoCounter != nullptr) {
+  if (g_logoCounter != nullptr && !g_imguiSkipped) {
     static std::uint32_t s_logoSeen = 0;
     static int s_logoHold = 0;  // frames the bars stay after the last logo draw
     static const int s_logoHoldMax = [] {
@@ -584,7 +607,11 @@ void end_frame() noexcept {
       }
     }
   }
-  auto imguiDrawData = imgui::freeze();
+  imgui::DrawData imguiDrawData;
+  if (!g_imguiSkipped) {
+    imguiDrawData = imgui::freeze();
+    g_imguiLastVerts = ImGui::GetDrawData() != nullptr ? ImGui::GetDrawData()->TotalVtxCount : -1;
+  }
 
   const auto& presentSource = webgpu::present_source();
   const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
@@ -603,15 +630,24 @@ void end_frame() noexcept {
 
   gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
                   imguiDrawData = std::move(imguiDrawData)](wgpu::CommandEncoder& encoder) {
-    wgpu::Texture currentTexture;
-    wgpu::TextureView currentView;
-    auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
     // Draws were skipped this frame because their pipelines are still compiling (first run, or
     // the first after an update): keep the last image on screen instead of a frame with holes
     // (team select flashing white, characters drawn in pieces). At most ~2 s.
     static int s_heldFrames = 0;
     const bool hold = gfx::take_skipped_draws() != 0 && s_heldFrames < 120;
     s_heldFrames = hold ? s_heldFrames + 1 : 0;
+    // SH_SUBMIT_THREAD: el Submit y el Present van al hilo de envío y el worker sigue con los passes
+    // del siguiente present. Antes de pedir la textura del swapchain, el present anterior tiene que
+    // estar enviado y presentado; así además los WriteBuffer de aquí abajo (resample, ImGui) quedan
+    // detrás de su Submit, como antes.
+    const bool async = gfx::submit_async();
+    const uint64_t ptId = gfx::render_worker::g_curFrameId;
+    gfx::ptrace_mark(ptId, 2);
+    gfx::render_worker::drain_submit();
+    gfx::ptrace_mark(ptId, 3);
+    wgpu::Texture currentTexture;
+    wgpu::TextureView currentView;
+    auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
     {
       window::SurfaceLock surfaceLock;
       if (!hold && window::is_presentable() && g_surface) {
@@ -619,6 +655,7 @@ void end_frame() noexcept {
         wgpu::SurfaceTexture surfaceTexture;
         g_surface.GetCurrentTexture(&surfaceTexture);
         surfaceStatus = surfaceTexture.status;
+        gfx::ptrace_mark(ptId, 4);
         if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
           currentTexture = std::move(surfaceTexture.texture);
           currentView = currentTexture.CreateView();
@@ -707,69 +744,85 @@ void end_frame() noexcept {
       Log.info("Skipping present; window not presentable");
     }
     webgpu::gpu_prof::frame_end(encoder);
-    gfx::gpu_time_end(encoder);
+    const int gpuTimeSlot = gfx::gpu_time_end(encoder);
     const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
     const auto buffer = encoder.Finish(&cmdBufDescriptor);
-    {
-      ZoneScopedN("Queue Submit");
-      g_queue.Submit(1, &buffer);
+    gfx::ptrace_mark(ptId, 5);
+    gfx::render_worker::post_submit(
+        gfx::render_worker::g_curFrameId,
+        [buffer, canPresent, hold, surfaceStatus, gpuTimeSlot, ptId] {
+          gfx::ptrace_mark(ptId, 6);
+          const auto pf0 = std::chrono::steady_clock::now();
+          {
+            ZoneScopedN("Queue Submit");
+            g_queue.Submit(1, &buffer);
 #ifndef _WIN32
-      // Debug: SH_GPU_SYNC=1 waits for the GPU after every frame (hazard isolation).
-      static const bool gpuSync = std::getenv("SH_GPU_SYNC") != nullptr;
-      if (gpuSync) {
-        bool done = false;
-        auto fut = g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
-                                               [&done](wgpu::QueueWorkDoneStatus, wgpu::StringView) { done = true; });
-        webgpu::g_instance.WaitAny(fut, UINT64_MAX);
-      }
+            // Debug: SH_GPU_SYNC=1 waits for the GPU after every frame (hazard isolation).
+            static const bool gpuSync = std::getenv("SH_GPU_SYNC") != nullptr;
+            if (gpuSync) {
+              bool done = false;
+              auto fut = g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
+                                                     [&done](wgpu::QueueWorkDoneStatus, wgpu::StringView) { done = true; });
+              webgpu::g_instance.WaitAny(fut, UINT64_MAX);
+            }
 #endif
-    }
-    webgpu::gpu_prof::after_submit();
-    gfx::gpu_time_after_submit();
-    burst::after_submit();
-    if (canPresent && g_surface) {
-      ZoneScopedN("Present");
-      wgpu::ConvertibleStatus status = wgpu::Status::Error;
-      {
-        window::SurfaceLock surfaceLock;
-        if (window::is_presentable()) {
-          status = g_surface.Present();
-        }
-      }
-      if (status) {
-        gfx::after_present();
-      } else {
-        Log.warn("Surface present failed");
-        webgpu::release_surface();
-      }
-    } else if (g_surface && !hold) {
-      switch (surfaceStatus) {
-      case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
-        Log.warn("Surface texture acquisition timed out");
-        break;
-      case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
-      case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
-        Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
-        window::push_custom_event(window::CustomEvent::RefreshSurface);
-        break;
-      case wgpu::SurfaceGetCurrentTextureStatus::Lost:
-        Log.warn("Surface texture is {}, releasing surface", magic_enum::enum_name(surfaceStatus));
-        webgpu::release_surface();
-        break;
-      case wgpu::SurfaceGetCurrentTextureStatus::Error:
-        Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
-        g_surface = {};
-        break;
-      default:
-        if (!window::is_presentable()) {
-          webgpu::release_surface();
-        } else {
-          Log.error("Failed to get surface texture: {}", magic_enum::enum_name(surfaceStatus));
-        }
-        break;
-      }
-    }
-    gfx::after_submit();
+          }
+          const auto pf1 = std::chrono::steady_clock::now();
+          gfx::ptrace_mark(ptId, 7);
+          webgpu::gpu_prof::after_submit();
+          gfx::gpu_time_after_submit(gpuTimeSlot);
+          burst::after_submit();
+          if (canPresent && g_surface) {
+            ZoneScopedN("Present");
+            wgpu::ConvertibleStatus status = wgpu::Status::Error;
+            {
+              window::SurfaceLock surfaceLock;
+              if (window::is_presentable()) {
+                status = g_surface.Present();
+              }
+            }
+            if (status) {
+              gfx::ptrace_mark(ptId, 8);
+              gfx::after_present();
+              if (aurora_present_perf_hook != nullptr)
+                aurora_present_perf_hook(
+                    std::chrono::duration<double, std::milli>(pf1 - pf0).count(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf1).count(),
+                    gfx::gpu_time_last_ms());
+            } else {
+              Log.warn("Surface present failed");
+              webgpu::release_surface();
+            }
+          } else if (g_surface && !hold) {
+            switch (surfaceStatus) {
+            case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
+              Log.warn("Surface texture acquisition timed out");
+              break;
+            case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
+            case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
+              Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
+              window::push_custom_event(window::CustomEvent::RefreshSurface);
+              break;
+            case wgpu::SurfaceGetCurrentTextureStatus::Lost:
+              Log.warn("Surface texture is {}, releasing surface", magic_enum::enum_name(surfaceStatus));
+              webgpu::release_surface();
+              break;
+            case wgpu::SurfaceGetCurrentTextureStatus::Error:
+              Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
+              g_surface = {};
+              break;
+            default:
+              if (!window::is_presentable()) {
+                webgpu::release_surface();
+              } else {
+                Log.error("Failed to get surface texture: {}", magic_enum::enum_name(surfaceStatus));
+              }
+              break;
+            }
+          }
+          gfx::after_submit();
+        },
+        async);
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);
@@ -800,6 +853,7 @@ AuroraInfo aurora_initialize(int argc, char* argv[], const AuroraConfig* config)
 void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
+void aurora_light_present(bool on) { aurora::g_lightPresent = on; }
 void aurora_end_frame() { aurora::end_frame(); }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const char* aurora_get_gpu_info() {
@@ -841,6 +895,10 @@ extern "C" void aurora_set_fps_overlay(bool enabled) { aurora::g_fpsOverlay = en
 extern "C" void aurora_set_side_bars(float fraction) { aurora::g_sideBars = fraction; }
 extern "C" void aurora_set_logo_counter(const volatile std::uint32_t* counter) { aurora::g_logoCounter = counter; }
 extern "C" void aurora_set_fullscreen(bool enabled) {
+  if (aurora::g_windowThread != std::thread::id{} && std::this_thread::get_id() != aurora::g_windowThread) {
+    aurora::g_fullscreenReq.store(enabled ? 1 : 0);
+    return;
+  }
   if (aurora::window::get_fullscreen() != enabled)
     aurora::window::set_fullscreen(enabled);
 }

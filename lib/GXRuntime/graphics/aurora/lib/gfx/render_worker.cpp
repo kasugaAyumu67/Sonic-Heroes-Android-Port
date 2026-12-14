@@ -20,6 +20,20 @@
 
 namespace aurora::gfx::render_worker {
 namespace {
+#ifdef _WIN32
+// SH_THREAD_PRIO (1 por defecto = por encima de lo normal, 0 = no, 2 = la mas alta): los hilos del juego y
+// del render no ceden la CPU a otros programas (con escritorio remoto o compilando, el render se quedaba sin
+// CPU, el juego esperaba 8-15 ms en sus vallas y bajaba de 60).
+void boost_thread() {
+  static const int prio = [] {
+    const char* v = std::getenv("SH_THREAD_PRIO");
+    const int m = v != nullptr ? std::atoi(v) : 1;
+    return m <= 0 ? 0 : m >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+  }();
+  if (prio != 0)
+    SetThreadPriority(GetCurrentThread(), prio);
+}
+#endif
 constexpr size_t QueueCapacity = 256;
 constexpr auto IdlePumpInterval = std::chrono::milliseconds{1};
 
@@ -46,6 +60,7 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
 // (pruebas A/B en el mismo proceso: un modo en los presents pares y otro en los impares), a wcyc.log.
 const bool g_wcycOn = std::getenv("SH_WCYC") != nullptr;
 uint64_t g_wcyc[2] = {}, g_wcnt[2] = {};
+uint64_t g_encCyc = 0, g_encWallNs = 0;
 uint64_t thread_cycles() {
 #ifdef _WIN32
   ULONG64 c = 0;
@@ -58,9 +73,92 @@ uint64_t thread_cycles() {
 #endif
 }
 
+// Hilo de envío (SH_SUBMIT_THREAD). Los trabajos se ejecutan en orden; drain_submit espera a que la
+// cola quede vacía y sin trabajo en curso.
+std::atomic<uint64_t> g_scyc[2] = {};  // SH_WCYC: ciclos del hilo de envío por paridad
+struct SubmitJob {
+  uint64_t frameId = 0;
+  WorkCallback work;
+};
+std::thread g_submitThread;
+std::mutex g_subMutex;
+std::condition_variable g_subCv;      // hay trabajo o hay que parar
+std::condition_variable g_subIdleCv;  // la cola se ha vaciado
+std::deque<SubmitJob> g_subJobs;
+bool g_subBusy = false;
+bool g_subStop = false;
+std::atomic_bool g_subRunning = false;
+std::thread::id g_submitThreadId;
+
+void submit_main() {
+#ifdef _WIN32
+  SetThreadDescription(GetCurrentThread(), L"render-submit");
+  boost_thread();
+#endif
+  std::unique_lock lock{g_subMutex};
+  while (true) {
+    g_subCv.wait(lock, [] { return g_subStop || !g_subJobs.empty(); });
+    if (g_subJobs.empty()) {
+      break;  // g_subStop
+    }
+    SubmitJob job = std::move(g_subJobs.front());
+    g_subJobs.pop_front();
+    g_subBusy = true;
+    lock.unlock();
+    {
+      ZoneScopedN("Submit job");
+      const uint64_t c0 = g_wcycOn && job.frameId != 0 ? thread_cycles() : 0;
+      job.work();
+      if (c0 != 0) {
+        g_scyc[job.frameId & 1u].fetch_add(thread_cycles() - c0, std::memory_order_relaxed);
+      }
+    }
+    job.work = nullptr;
+    lock.lock();
+    g_subBusy = false;
+    if (g_subJobs.empty()) {
+      g_subIdleCv.notify_all();
+    }
+  }
+  g_subBusy = false;
+  g_subIdleCv.notify_all();
+}
+
+void start_submit_thread() {
+  if (submit_thread_mode() == 0 || g_subRunning) {
+    return;
+  }
+  {
+    std::lock_guard lock{g_subMutex};
+    g_subStop = false;
+    g_subJobs.clear();
+    g_subBusy = false;
+  }
+  g_submitThread = std::thread(submit_main);
+  g_submitThreadId = g_submitThread.get_id();
+  g_subRunning = true;
+}
+
+void stop_submit_thread() {
+  if (!g_subRunning) {
+    return;
+  }
+  drain_submit();
+  {
+    std::lock_guard lock{g_subMutex};
+    g_subStop = true;
+  }
+  g_subCv.notify_all();
+  if (g_submitThread.joinable()) {
+    g_submitThread.join();
+  }
+  g_subRunning = false;
+}
+
 void worker_main() {
 #ifdef _WIN32
   SetThreadDescription(GetCurrentThread(), L"render-worker");
+  boost_thread();
   g_workerOsTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
 #endif
 #ifdef TRACY_ENABLE
@@ -82,16 +180,30 @@ void worker_main() {
       ZoneScopedN("QueueItem work");
       g_curFrameId = item->frameId;
       const uint64_t c0 = g_wcycOn && item->frameId != 0 ? thread_cycles() : 0;
+      const auto w0 = c0 != 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       item->work();
       if (c0 != 0) {
         const int par = static_cast<int>(item->frameId & 1u);
-        g_wcyc[par] += thread_cycles() - c0;
+        const uint64_t dc = thread_cycles() - c0;
+        g_wcyc[par] += dc;
+        if (item->type == ItemType::EncodePass) {  // codificación: tiempo real frente a ciclos (esperas)
+          g_encWallNs += static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count());
+          g_encCyc += dc;
+        }
         if (item->type == ItemType::EndFrame && ++g_wcnt[par] == 3000) {
           static FILE* f = std::fopen("wcyc.log", "a");
           if (f != nullptr) {
-            std::fprintf(f, "par %llu: %.1f kcyc/present | par %llu: %.1f kcyc/present\n", 0ull,
-                         g_wcnt[0] ? g_wcyc[0] / 1000.0 / g_wcnt[0] : 0.0, 1ull,
-                         g_wcnt[1] ? g_wcyc[1] / 1000.0 / g_wcnt[1] : 0.0);
+            const uint64_t s0 = g_scyc[0].exchange(0), s1 = g_scyc[1].exchange(0);
+            const double np = static_cast<double>(g_wcnt[0] + g_wcnt[1]);
+            std::fprintf(f,
+                         "par %llu: %.1f kcyc/present | par %llu: %.1f kcyc/present | envio %.1f | %.1f | passes: "
+                         "%.1f kcyc, %.1f us reales\n",
+                         0ull, g_wcnt[0] ? g_wcyc[0] / 1000.0 / g_wcnt[0] : 0.0, 1ull,
+                         g_wcnt[1] ? g_wcyc[1] / 1000.0 / g_wcnt[1] : 0.0,
+                         g_wcnt[0] ? s0 / 1000.0 / g_wcnt[0] : 0.0, g_wcnt[1] ? s1 / 1000.0 / g_wcnt[1] : 0.0,
+                         np > 0 ? g_encCyc / 1000.0 / np : 0.0, np > 0 ? g_encWallNs / 1000.0 / np : 0.0);
+            g_encCyc = g_encWallNs = 0;
             std::fflush(f);
           }
           g_wcyc[0] = g_wcyc[1] = g_wcnt[0] = g_wcnt[1] = 0;
@@ -225,7 +337,22 @@ void FrameSlotPool::release(size_t slot) {
       m_freeSlots[slot] = true;
     }
   }
-  m_cv.notify_one();
+  m_cv.notify_all();
+}
+
+void FrameSlotPool::wait_free(size_t count, std::chrono::nanoseconds timeout) {
+  std::unique_lock lock{m_mutex};
+  m_cv.wait_for(lock, timeout,
+                [&] { return m_kick || static_cast<size_t>(std::ranges::count(m_freeSlots, true)) >= count; });
+  m_kick = false;
+}
+
+void FrameSlotPool::notify() {
+  {
+    std::lock_guard lock{m_mutex};
+    m_kick = true;
+  }
+  m_cv.notify_all();
 }
 
 void FrameSlotPool::reset() {
@@ -248,6 +375,7 @@ void initialize() {
   g_queue.reset();
   g_pendingItems.store(0, std::memory_order_release);
   g_thread = std::thread(worker_main);
+  start_submit_thread();
 }
 
 void shutdown() {
@@ -260,6 +388,7 @@ void shutdown() {
   if (g_thread.joinable()) {
     g_thread.join();
   }
+  stop_submit_thread();
   g_running.store(false, std::memory_order_release);
   g_queue.close();
   g_queue.reset();
@@ -299,7 +428,9 @@ void enqueue_work(WorkCallback work) {
 }
 
 void synchronize() {
-  if (is_worker_thread()) {
+  // El hilo de envío es parte del worker (release_surface tras un Present fallido): esperar al worker
+  // desde ahí se bloquearía, porque el worker puede estar esperando a este hilo en drain_submit.
+  if (is_worker_thread() || std::this_thread::get_id() == g_submitThreadId) {
     return;
   }
 
@@ -309,8 +440,52 @@ void synchronize() {
       .type = ItemType::Sync,
       .sync = sync,
   });
-  std::unique_lock lock{sync->mutex};
-  sync->cv.wait(lock, [&] { return sync->complete; });
+  {
+    std::unique_lock lock{sync->mutex};
+    sync->cv.wait(lock, [&] { return sync->complete; });
+  }
+  drain_submit();  // y lo que el worker haya pasado al hilo de envío
+}
+
+int submit_thread_mode() noexcept {
+  static const int mode = [] {
+    const char* e = std::getenv("SH_SUBMIT_THREAD");
+    return e != nullptr ? std::clamp(std::atoi(e), 0, 2) : 1;
+  }();
+  return mode;
+}
+
+bool submit_async(uint64_t frameId) noexcept {
+  switch (submit_thread_mode()) {
+  case 1:
+    return g_subRunning;
+  case 2:
+    return g_subRunning && (frameId & 1u) != 0;
+  default:
+    return false;
+  }
+}
+
+void post_submit(uint64_t frameId, WorkCallback job, bool async) {
+  if (!async || !g_subRunning || std::this_thread::get_id() == g_submitThreadId) {
+    drain_submit();
+    job();
+    return;
+  }
+  {
+    std::lock_guard lock{g_subMutex};
+    g_subJobs.push_back({frameId, std::move(job)});
+  }
+  g_subCv.notify_one();
+}
+
+void drain_submit() {
+  if (!g_subRunning || std::this_thread::get_id() == g_submitThreadId) {
+    return;
+  }
+  ZoneScopedN("Drain submit");
+  std::unique_lock lock{g_subMutex};
+  g_subIdleCv.wait(lock, [] { return g_subJobs.empty() && !g_subBusy; });
 }
 
 uint64_t g_curFrameId = 0;
@@ -320,6 +495,9 @@ bool is_worker_thread() noexcept { return g_workerThreadId == std::this_thread::
 bool is_idle() noexcept { return g_pendingItems.load(std::memory_order_acquire) == 0; }
 
 } // namespace aurora::gfx::render_worker
+
+// Ciclos de CPU del hilo que llama (SH_WCYC; aurora_interp mide draw_again por paridad).
+extern "C" unsigned long long aurora_thread_cycles() { return aurora::gfx::render_worker::thread_cycles(); }
 
 // OS thread id of the render worker (Windows; 0 elsewhere): the sampling profiler (SH_PROF ...:worker).
 extern "C" unsigned long aurora_render_worker_tid() {

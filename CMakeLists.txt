@@ -13,7 +13,12 @@ set(SH_PPC_DIR "" CACHE PATH "HeroesRecomp output directory (ppc/)")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(AURORA_ENABLE_DVD ON CACHE BOOL "" FORCE)   # pulls in nod (disc image reader)
 set(AURORA_DAWN_PROVIDER package CACHE STRING "" FORCE)
-set(AURORA_NOD_PROVIDER package CACHE STRING "" FORCE)
+if(ANDROID)
+    # nod has no prebuilt Android package: build it from source (needs Rust + the aarch64-linux-android target).
+    set(AURORA_NOD_PROVIDER vendor CACHE STRING "" FORCE)
+else()
+    set(AURORA_NOD_PROVIDER package CACHE STRING "" FORCE)
+endif()
 set(AURORA_NOD_LINKAGE static CACHE STRING "" FORCE)
 set(AURORA_SDL3_PROVIDER vendor CACHE STRING "" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_SDL "${CMAKE_CURRENT_SOURCE_DIR}/lib/SDL" CACHE PATH "" FORCE)
@@ -28,8 +33,30 @@ else()
     else()
         set(SH_LINE_INFO -g1)
     endif()
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>
-                        "$<$<COMPILE_LANGUAGE:C,CXX>:${SH_LINE_INFO}>")
+    if(NOT ANDROID)
+        # x86 only: arm64 Android clang rejects -mavx2 / -mfma (abseil fails to build).
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma>)
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${SH_LINE_INFO}>")
+endif()
+if(ANDROID)
+    # Static SDL3: its Android internals (Android_LockActivityMutex, used by Aurora) are hidden in a shared
+    # build. The workflow removes "SDL3" from SDLActivity.getLibraries() so the Java side loads only main.
+    set(AURORA_SDL3_LINKAGE static CACHE STRING "" FORCE)
+    # No zstd for arm64 Android here: the shader cache is stored uncompressed.
+    set(AURORA_CACHE_USE_ZSTD OFF CACHE BOOL "" FORCE)
+endif()
+if(ANDROID)
+    # The runtime reads .pak files with zstd (pak.cpp): build zstd from source for Android.
+    include(FetchContent)
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(zstd
+        URL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
+        SOURCE_SUBDIR build/cmake)
+    FetchContent_MakeAvailable(zstd)
 endif()
 add_subdirectory(lib/GXRuntime EXCLUDE_FROM_ALL)
 
@@ -38,16 +65,19 @@ add_library(sh_disc STATIC common/disc_export.cpp)
 target_include_directories(sh_disc PUBLIC common)
 target_link_libraries(sh_disc PUBLIC aurora::dvd)
 
-add_executable(shexport tools/shexport.cpp)
-target_link_libraries(shexport PRIVATE sh_disc)
+# Host tools (run on the build machine, never on the phone): skipped in the Android build.
+if(NOT ANDROID)
+    add_executable(shexport tools/shexport.cpp)
+    target_link_libraries(shexport PRIVATE sh_disc)
 
-# ---- HeroesRecomp: static recompiler, Gekko PowerPC -> C++ ----
-add_executable(heroesrecomp
-    recomp/main.cpp
-    recomp/dol.cpp
-    recomp/analysis.cpp
-    recomp/emitter.cpp)
-target_include_directories(heroesrecomp PRIVATE recomp runtime/include)
+    # ---- HeroesRecomp: static recompiler, Gekko PowerPC -> C++ ----
+    add_executable(heroesrecomp
+        recomp/main.cpp
+        recomp/dol.cpp
+        recomp/analysis.cpp
+        recomp/emitter.cpp)
+    target_include_directories(heroesrecomp PRIVATE recomp runtime/include)
+endif()
 
 # ---- The game ----
 if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h")
@@ -92,6 +122,15 @@ if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h" AND EXISTS "${CMAKE_CURREN
         runtime/src/pak.cpp
         runtime/src/menu_assets.cpp
         runtime/src/menu_title_font.cpp
+        runtime/src/menu_words.cpp
+        runtime/src/stick_options.cpp
+        runtime/src/main_menu_exit.cpp
+        runtime/src/cutscene_skip.cpp
+        runtime/src/team_blast_homing.cpp
+        runtime/src/stage_language.cpp
+        runtime/src/menu_bgm.cpp
+        runtime/src/maestro_card.cpp
+        runtime/src/native_menu.cpp
         runtime/src/profiler.cpp)
     if(WIN32)
         list(APPEND SH_RUNTIME_SOURCES runtime/src/platform_win.cpp runtime/src/installer.cpp runtime/src/update_window.cpp runtime/res/app.rc)
@@ -99,6 +138,12 @@ if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h" AND EXISTS "${CMAKE_CURREN
         list(APPEND SH_RUNTIME_SOURCES runtime/src/platform_posix.cpp runtime/src/installer_posix.cpp
              runtime/src/update_window_posix.cpp runtime/src/ui_posix.cpp)
         find_package(Threads REQUIRED)
+    endif()
+    # Android builds zstd from source (see above); desktop uses the system package.
+    if(ANDROID)
+        set(SH_ZSTD_TARGET libzstd_static)
+    else()
+        set(SH_ZSTD_TARGET zstd::libzstd)
     endif()
     function(sh_game_exe name)
         if(WIN32)
@@ -111,8 +156,8 @@ if(SH_PPC_DIR AND EXISTS "${SH_PPC_DIR}/ppc_config.h" AND EXISTS "${CMAKE_CURREN
         endif()
         target_include_directories(${name} PRIVATE runtime/include runtime/src)
         # Release version (updater.cpp compares it with the latest GitHub release): bump per release.
-        target_compile_definitions(${name} PRIVATE SH_VERSION="0.9.5")
-        target_link_libraries(${name} PRIVATE sh_ppc sh_disc GXRuntime::runtime GXRuntime::aurora zstd::libzstd)
+        target_compile_definitions(${name} PRIVATE SH_VERSION="0.9.6")
+        target_link_libraries(${name} PRIVATE sh_ppc sh_disc GXRuntime::runtime GXRuntime::aurora ${SH_ZSTD_TARGET})
         if(WIN32)
             target_link_libraries(${name} PRIVATE winmm comctl32 comdlg32 gdiplus bcrypt dwmapi dbghelp shell32)
         elseif(ANDROID)

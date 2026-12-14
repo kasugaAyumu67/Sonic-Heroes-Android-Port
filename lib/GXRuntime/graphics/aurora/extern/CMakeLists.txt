@@ -208,11 +208,36 @@ if (AURORA_ENABLE_GX)
     )
     target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR})
 
+    # The SDL3 backend asks the system for every display's bounds, usable area and scale on every
+    # frame (each present, hundreds a second; on X11 a server round trip each). Only multi-viewport
+    # windows use that list: built from a copy that refreshes it once a second.
+    file(READ ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp _aurora_sdl3_src)
+    string(REPLACE "    // Update monitors\n    ImGui_ImplSDL3_UpdateMonitors();"
+      "    // Update monitors (aurora: once a second)\n    {\n        static Uint64 s_monitors_at = 0;\n        const Uint64 t = SDL_GetTicks();\n        if (s_monitors_at == 0 || t - s_monitors_at >= 1000) {\n            s_monitors_at = t;\n            ImGui_ImplSDL3_UpdateMonitors();\n        }\n    }"
+      _aurora_sdl3_new "${_aurora_sdl3_src}")
+    if (_aurora_sdl3_new STREQUAL _aurora_sdl3_src)
+      message(WARNING "aurora: imgui_impl_sdl3.cpp monitor update not found, using it unchanged")
+    endif ()
+    # It also asks the system for the global mouse position on every frame while the window has
+    # focus (GetCursorPos, a system call each present). Its mouse motion events already give the
+    # position while the mouse is over the window: polled only when it is not, at most every 16 ms.
+    set(_aurora_sdl3_mouse_src "${_aurora_sdl3_new}")
+    string(REPLACE "        if (bd->MouseCanUseGlobalState && bd->MouseButtonsDown == 0 && !is_relative_mouse_mode)\n"
+      "        static Uint64 s_aurora_mouse_at = 0;\n        const Uint64 aurora_mouse_t = SDL_GetTicks();\n        const bool aurora_mouse_poll = bd->MouseWindowID == 0 && (s_aurora_mouse_at == 0 || aurora_mouse_t - s_aurora_mouse_at >= 16);\n        if (aurora_mouse_poll)\n            s_aurora_mouse_at = aurora_mouse_t;\n        if (bd->MouseCanUseGlobalState && bd->MouseButtonsDown == 0 && !is_relative_mouse_mode && aurora_mouse_poll)\n"
+      _aurora_sdl3_new "${_aurora_sdl3_mouse_src}")
+    if (_aurora_sdl3_new STREQUAL _aurora_sdl3_mouse_src)
+      message(WARNING "aurora: imgui_impl_sdl3.cpp global mouse poll not found, left as it is")
+    endif ()
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_sdl3_aurora.cpp.tmp "${_aurora_sdl3_new}")
+    file(COPY_FILE ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_sdl3_aurora.cpp.tmp
+      ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_sdl3_aurora.cpp ONLY_IF_DIFFERENT)
+
     add_library(imgui_backends STATIC
-      ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+      ${CMAKE_CURRENT_BINARY_DIR}/imgui_impl_sdl3_aurora.cpp
       ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
       ${imgui_SOURCE_DIR}/backends/imgui_impl_wgpu.cpp
     )
+    target_include_directories(imgui_backends PRIVATE ${imgui_SOURCE_DIR}/backends)
     target_compile_definitions(imgui_backends PRIVATE IMGUI_IMPL_WEBGPU_BACKEND_DAWN)
     target_link_libraries(imgui_backends PRIVATE imgui ${AURORA_SDL3_TARGET} dawn::webgpu_dawn)
     target_link_libraries(imgui PUBLIC imgui_backends)

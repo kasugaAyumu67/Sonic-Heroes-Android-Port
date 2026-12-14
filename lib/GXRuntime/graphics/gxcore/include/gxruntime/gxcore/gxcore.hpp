@@ -77,6 +77,7 @@ extern unsigned g_watch_count;
 // 3+3 and a 6th one (PC options) is drawn with the game's own hexagon art plus our icon.
 extern std::uint32_t g_opt_alive_frame;  // g_hud_frame when the options selection last ran
 extern bool g_opt_pc_selected;           // cursor on the PC hexagon
+extern unsigned g_opt_title_slot;        // the PC hexagon's title: plain (1) or HD (9) art
 // slot 0: icon (RGBA8), slot 1: title shown while the PC hexagon is selected,
 // slot 2: pause menu "Options" word, slot 3: pause menu box art one line taller.
 // In-stage pause menu Options line (runtime pause_options.cpp): the game's box art and its
@@ -90,6 +91,9 @@ struct PauseOpt {
 };
 extern PauseOpt g_pause_opt;
 void set_opt_texture(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba);
+// Same, the texture keeping its exact width (no rounding up to whole tiles: art that maps 1:1 on a
+// game sprite of that width).
+void set_opt_texture_exact(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba);
 // Same with a mip chain (art drawn smaller than its size, e.g. an HD icon): trilinear.
 void set_opt_texture_mipped(unsigned slot, std::uint32_t w, std::uint32_t h, const std::uint8_t* rgba);
 // Texture filtering: smooth = always bilinear/trilinear (+anisotropy); false = game filters.
@@ -116,6 +120,11 @@ extern HdTextCellsFn g_hd_text_cells;
 using HdFontAtlasFn = bool (*)(const std::uint8_t* lo, std::uint32_t width, std::uint32_t height,
                                std::uint8_t* hd4x);
 extern HdFontAtlasFn g_hd_font_atlas;
+// Per-cell signature of the HD atlas just drawn (22x22 cells of 24 texels, 0 = empty; nullptr when
+// the last call drew none): the renderer keeps a few atlas textures and uploads only the cells that
+// differ from what the one it rewrites holds.
+using HdFontCellsFn = const std::uint64_t* (*)(std::uint32_t* count);
+extern HdFontCellsFn g_hd_font_cells;
 extern unsigned g_texture_replace_generation;
 // Textures served by a texture pack (mods/), for the log / tests.
 extern unsigned g_pack_texture_hits;

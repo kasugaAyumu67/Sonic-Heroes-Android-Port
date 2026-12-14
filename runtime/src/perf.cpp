@@ -216,6 +216,28 @@ struct DropInfo {
     char why[600] = {};
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SH_PRINTF_FMT(fmt_idx, args_idx) __attribute__((format(printf, fmt_idx, args_idx)))
+#else
+#define SH_PRINTF_FMT(fmt_idx, args_idx)
+#endif
+
+// Anade un motivo a la lista de causas de caida de frames. El atributo de
+// formato hace que el compilador compruebe cada llamada (el formato debe ser
+// un literal), en lugar de reenviar un formato no literal a snprintf.
+SH_PRINTF_FMT(4, 5)
+static void DropAdd(DropInfo& d, int& wn, int bit, const char* fmt, ...) {
+    d.mask |= 1u << bit;
+    if (wn > 0 && wn < int(sizeof d.why) - 3)
+        wn += std::snprintf(d.why + wn, sizeof d.why - wn, ", ");
+    if (wn < int(sizeof d.why)) {
+        va_list ap;
+        va_start(ap, fmt);
+        wn += std::vsnprintf(d.why + wn, sizeof d.why - wn, fmt, ap);
+        va_end(ap);
+    }
+}
+
 DropInfo DropStudy(const DropEv& p, const std::vector<DropEv>& hist, float norm, float target_ms) {
     DropInfo d;
     const float iv = p.v[0];
@@ -247,39 +269,32 @@ DropInfo DropStudy(const DropEv& p, const std::vector<DropEv>& hist, float norm,
         }
     }
     int wn = 0;
-    const auto add = [&](int bit, const char* fmt, auto... a) {
-        d.mask |= 1u << bit;
-        if (wn > 0 && wn < int(sizeof d.why) - 3)
-            wn += std::snprintf(d.why + wn, sizeof d.why - wn, ", ");
-        if (wn < int(sizeof d.why))
-            wn += std::snprintf(d.why + wn, sizeof d.why - wn, fmt, a...);
-    };
     if (d.pipes)
-        add(0, "shaders compilados %u", d.pipes);
+        DropAdd(d, wn, 0, "shaders compilados %u", d.pipes);
     if (d.texms > 2.f)
-        add(1, "texturas nuevas %u (%.1f ms)", d.tex, d.texms);
+        DropAdd(d, wn, 1, "texturas nuevas %u (%.1f ms)", d.tex, d.texms);
     if (d.dvd)
-        add(2, "disco %u lecturas (%.1f ms)", d.dvd, d.dvdms);
+        DropAdd(d, wn, 2, "disco %u lecturas (%.1f ms)", d.dvd, d.dvdms);
     if (p.v[2] > iv * 0.4f)
-        add(3, "Present() bloqueado %.1f ms (GPU/compositor/vsync)", p.v[2]);
+        DropAdd(d, wn, 3, "Present() bloqueado %.1f ms (GPU/compositor/vsync)", p.v[2]);
     if (d.gpu > std::max(target_ms, norm))
-        add(4, "GPU %.1f ms (objetivo %.1f)", d.gpu, target_ms);
+        DropAdd(d, wn, 4, "GPU %.1f ms (objetivo %.1f)", d.gpu, target_ms);
     if (d.game_busy > 16.7f)
-        add(5, "juego lento: frame ocupado %.1f ms", d.game_busy);
+        DropAdd(d, wn, 5, "juego lento: frame ocupado %.1f ms", d.game_busy);
     else if (d.games == 0 && iv > 20.f)
-        add(6, "sin frame del juego en %.0f ms", iv);
+        DropAdd(d, wn, 6, "sin frame del juego en %.0f ms", iv);
     if (d.rcpu > target_ms)
-        add(7, "CPU render %.1f ms (parse+present+menu)", d.rcpu);
+        DropAdd(d, wn, 7, "CPU render %.1f ms (parse+present+menu)", d.rcpu);
     if (d.imax > target_ms)
-        add(8, "interpolado lento %.1f ms", d.imax);
+        DropAdd(d, wn, 8, "interpolado lento %.1f ms", d.imax);
     if (d.slot)
-        add(9, "sin hueco de frame %u (GPU/envio atrasados)", d.slot);
+        DropAdd(d, wn, 9, "sin hueco de frame %u (GPU/envio atrasados)", d.slot);
     if (d.blk)
-        add(10, "interpolado esperando al juego %u", d.blk);
+        DropAdd(d, wn, 10, "interpolado esperando al juego %u", d.blk);
     if (p.v[1] > iv * 0.3f)
-        add(11, "Submit %.1f ms", p.v[1]);
+        DropAdd(d, wn, 11, "Submit %.1f ms", p.v[1]);
     if (wn == 0)
-        add(12, "ningun hilo ocupado: SO/planificador, vsync perdido o compositor");
+        DropAdd(d, wn, 12, "ningun hilo ocupado: SO/planificador, vsync perdido o compositor");
     return d;
 }
 

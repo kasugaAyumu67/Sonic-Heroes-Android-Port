@@ -304,7 +304,7 @@ public class ImportActivity extends Activity {
     }
 
     private void startGame() {
-        startActivity(new Intent(this, org.libsdl.app.SDLActivity.class));
+        startActivity(new Intent(this, GameActivity.class));
         finish();
     }
 

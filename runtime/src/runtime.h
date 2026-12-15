@@ -140,7 +140,11 @@ void EnsureLinuxShortcuts();  // menu entry + icon (installer_posix.cpp)
 enum class Aspect { Standard4x3, Wide16x9, Auto };
 struct Settings {
     // Video
+#ifdef __ANDROID__
+    Aspect aspect = Aspect::Auto;  // ultrawide without stretching on Android
+#else
     Aspect aspect = Aspect::Standard4x3;
+#endif
     float internal_scale = 0.f;  // 0 window pixels, < 0 fraction of them, else multiple of 640x480
     unsigned window_width = 0, window_height = 0;
     bool fullscreen = false;

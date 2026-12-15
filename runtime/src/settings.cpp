@@ -125,7 +125,11 @@ const char kDefaultIni[] =
     ";\n"
     "; aspect: 4:3 (original, con bandas laterales), 16:9 o auto (panoramico real con el\n"
     ";         aspecto de la ventana; amplia el campo de vision horizontal)\n"
+#ifdef __ANDROID__
+    "aspect = auto\n"  // Android: ultrawide without stretching by default (the options menu can change it)
+#else
     "aspect = 4:3\n"
+#endif
     "; pillarbox_2d: en 16:9/auto, muestra los videos en 4:3 (bandas laterales)\n"
     "pillarbox_2d = true\n"
     "; menus_4_3: en 16:9/auto, muestra los menus en 4:3 (bandas laterales)\n"

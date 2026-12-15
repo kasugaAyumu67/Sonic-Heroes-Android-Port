@@ -24,7 +24,7 @@
         </activity>
 
         <activity
-            android:name="org.libsdl.app.SDLActivity"
+            android:name=".GameActivity"
             android:label="@string/app_name"
             android:exported="false"
             android:screenOrientation="sensorLandscape"

@@ -672,16 +672,36 @@ void end_frame() noexcept {
     {
       static auto s_diagT = std::chrono::steady_clock::now();
       static uint32_t s_diagFrames = 0, s_diagPresented = 0;
+      static uint32_t s_diagHold = 0, s_diagNotPresentable = 0, s_diagNoSurface = 0, s_diagBadStatus = 0;
+      static wgpu::SurfaceGetCurrentTextureStatus s_diagLastStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       ++s_diagFrames;
-      if (canPresent)
+      if (canPresent) {
         ++s_diagPresented;
+      } else if (hold) {
+        ++s_diagHold;  // frame held on purpose: draws skipped while pipelines compile
+      } else if (!window::is_presentable()) {
+        ++s_diagNotPresentable;  // backgrounded or surface not ready
+      } else if (!g_surface) {
+        ++s_diagNoSurface;
+      } else {
+        ++s_diagBadStatus;  // GetCurrentTexture did not return SuccessOptimal
+        s_diagLastStatus = surfaceStatus;
+      }
       const auto now = std::chrono::steady_clock::now();
       if (now - s_diagT >= std::chrono::seconds(1)) {
-        Log.info("DIAG present: frames={} presented={} surfaceStatus={} presentable={} surface={} sideBars={}",
-                 s_diagFrames, s_diagPresented, static_cast<int>(surfaceStatus), window::is_presentable() ? 1 : 0,
-                 g_surface ? 1 : 0, g_sideBars);
+        // Warning whenever a frame did not reach the screen: info lines are filtered out by default,
+        // so the reason has to be a warning to show up in logcat.
+        if (s_diagPresented < s_diagFrames) {
+          Log.warn("DIAG present: frames={} presented={} hold={} notPresentable={} noSurface={} badStatus={} "
+                   "lastStatus={} surface={} sideBars={}",
+                   s_diagFrames, s_diagPresented, s_diagHold, s_diagNotPresentable, s_diagNoSurface, s_diagBadStatus,
+                   magic_enum::enum_name(s_diagLastStatus), g_surface ? 1 : 0, g_sideBars);
+        } else {
+          Log.info("DIAG present: frames={} presented={}", s_diagFrames, s_diagPresented);
+        }
         s_diagT = now;
         s_diagFrames = s_diagPresented = 0;
+        s_diagHold = s_diagNotPresentable = s_diagNoSurface = s_diagBadStatus = 0;
       }
     }
     if (canPresent) {
@@ -822,7 +842,7 @@ void end_frame() noexcept {
               break;
             case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
             case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
-              Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
+              Log.warn("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
               window::push_custom_event(window::CustomEvent::RefreshSurface);
               break;
             case wgpu::SurfaceGetCurrentTextureStatus::Lost:

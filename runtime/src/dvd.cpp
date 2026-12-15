@@ -290,6 +290,23 @@ bool DvdInit(const std::filesystem::path& game_dir) {
         std::filesystem::path path;
         uint32_t end;
     };
+    // sys/paths.tsv (written by the exporter): the file each FST entry was exported to, by entry index.
+    // Used instead of the names, which can't be matched across encodings (Shift-JIS on the disc).
+    std::map<uint32_t, std::filesystem::path> exported;
+    {
+        std::ifstream manifest(sys / "paths.tsv", std::ios::binary);
+        std::string line;
+        while (std::getline(manifest, line)) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos)
+                continue;
+            std::string rel = line.substr(tab + 1);
+            if (!rel.empty() && rel.back() == '\r')
+                rel.pop_back();
+            exported[(uint32_t)std::strtoul(line.c_str(), nullptr, 10)] =
+                game_dir / "files" / std::filesystem::path(std::u8string(rel.begin(), rel.end()));
+        }
+    }
     std::vector<Dir> stack{{game_dir / "files", count}};
     for (uint32_t i = 1; i < count; i++) {
         while (stack.size() > 1 && i >= stack.back().end)
@@ -303,9 +320,12 @@ bool DvdInit(const std::filesystem::path& game_dir) {
         const auto path = stack.back().path / FstName(name);
         if (dir)
             stack.push_back({path, Be32(e + 8)});
-        else
+        else {
+            const auto found = exported.find(i);
+            const std::filesystem::path file_path = found != exported.end() ? found->second : path;
             g_files.push_back({Be32(e + 4), Be32(e + 8),
-                               i < g_override.size() && !g_override[i].empty() ? g_override[i] : path});
+                               i < g_override.size() && !g_override[i].empty() ? g_override[i] : file_path});
+        }
     }
     // Every file the FST names must be on disk. A copy that lost files used to fail later, as a disc
     // read that never completed (the game sat on a blank screen), so it is checked here, once.

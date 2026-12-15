@@ -74,6 +74,7 @@ struct FstWalk {
     std::vector<std::pair<fs::path, uint32_t>> dirs;  // (path, child-end index)
     uint32_t total = 0;
     uint32_t done = 0;
+    std::string manifest;  // "<fst index>\t<path under files/>" per exported file
     const ExportProgress* progress = nullptr;
     std::string error;
     bool cancelled = false;
@@ -142,6 +143,7 @@ uint32_t ExportCallback(uint32_t index, NodNodeKind kind, const char* name, uint
     }
     if (!ExportFile(walk, index, path))
         return NOD_FST_STOP;
+    walk->manifest += std::to_string(index) + '\t' + std::string(rel.begin(), rel.end()) + '\n';
     ++walk->done;
     return index + 1;
 }
@@ -226,6 +228,15 @@ bool ExportDisc(const fs::path& image, const fs::path& out_dir, const std::strin
         *error = "exported " + std::to_string(walk.done) + " of " + std::to_string(walk.total) +
                  " files";
         return false;
+    }
+    {
+        // The runtime maps each FST entry to its file through this list, so names never have to match.
+        std::ofstream manifest(staging / "sys" / "paths.tsv", std::ios::binary | std::ios::trunc);
+        manifest << walk.manifest;
+        if (!manifest) {
+            *error = "can't write paths.tsv";
+            return false;
+        }
     }
     fs::remove_all(out_dir, ec);
     fs::rename(staging, out_dir, ec);

@@ -133,7 +133,13 @@ const char kDefaultIni[] =
     "; pillarbox_2d: en 16:9/auto, muestra los videos en 4:3 (bandas laterales)\n"
     "pillarbox_2d = true\n"
     "; menus_4_3: en 16:9/auto, muestra los menus en 4:3 (bandas laterales)\n"
+#ifdef __ANDROID__
+    "menus_4_3 = false\n"  // Android: auto fills the screen, menus included
+    "; ini_version: version de los valores por defecto de Android (no tocar)\n"
+    "ini_version = 2\n"
+#else
     "menus_4_3 = true\n"
+#endif
     "; hd_font: textos del juego redibujados en HD con la fuente Nunito\n"
     "hd_font = false\n"
     "; subtitle_bg: fondo detras de los subtitulos: no (como el juego), translucent o black\n"
@@ -335,6 +341,15 @@ void SettingsLoad(const std::filesystem::path& path) {
     // hud_16_9 (before 0.9.4) became hud: its value carries over instead of hud's default being added.
     if (auto it = kv.find("hud_16_9"); it != kv.end() && kv.find("hud") == kv.end())
         kv["hud"] = ParseBool(it->second) ? "16:9" : "4:3";
+#ifdef __ANDROID__
+    // Files from before ini_version kept aspect = 4:3 and menus_4_3 = true, and their values
+    // stay on every start. Once, move them to the Android defaults (auto, menus wide).
+    const bool android_migrate = kv.find("ini_version") == kv.end() || kv["ini_version"] != "2";
+    if (android_migrate) {
+        kv["aspect"] = "auto";
+        kv["menus_4_3"] = "false";
+    }
+#endif
     AddMissingKeys(path, kv);
     Settings& s = g_settings;
     if (auto it = kv.find("aspect"); it != kv.end()) {
@@ -471,6 +486,14 @@ void SettingsLoad(const std::filesystem::path& path) {
         const int m = std::atoi(it->second.c_str());
         s.msaa = (m == 2 || m == 4 || m == 8) ? (unsigned)m : 1u;
     }
+#ifdef __ANDROID__
+    if (android_migrate) {
+        SettingsSave();  // rewrites aspect and menus_4_3 in place
+        std::ofstream marker(path, std::ios::binary | std::ios::app);
+        marker << "ini_version = 2\n";
+        Log("settings: migrated to the Android defaults (aspect auto, menus wide)");
+    }
+#endif
     if (s.window_width == 0 || s.window_height == 0) {
         if (s.aspect == Aspect::Standard4x3) {
             s.window_width = 1280;

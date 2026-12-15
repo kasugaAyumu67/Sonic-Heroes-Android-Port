@@ -928,6 +928,43 @@ const TextureCacheStats& texture_cache_stats() { return g_textureCacheStats; }
 
 // EFB copy into a texture keyed by its destination address (as aurora copy_tex).
 // Notas: docs/notas_codigo.md#gxcore_draw-efb-copy
+// GXCopyDisp: the picture the game shows. The EFB region is resolved into one display texture and
+// the present blit shows that, as the XFB does on the GameCube. Presenting the EFB instead showed
+// whatever the frame had left there: the copy's clear colour, before the game drew the next frame.
+static void copy_display(const gxc::EfbCopyCommand& cmd) {
+  if (!gfx::frame_open())
+    return;
+  const gfx::ClipRect srcRect = gx::map_logical_scissor(gfx::ClipRect{
+      .x = static_cast<int32_t>(cmd.src_x),
+      .y = static_cast<int32_t>(cmd.src_y),
+      .width = static_cast<int32_t>(cmd.width),
+      .height = static_cast<int32_t>(cmd.height),
+  });
+  const uint32_t w = static_cast<uint32_t>(std::max(srcRect.width, 1));
+  const uint32_t h = static_cast<uint32_t>(std::max(srcRect.height, 1));
+  static TextureHandle s_display;
+  if (!s_display || s_display->size.width != w || s_display->size.height != h)
+    s_display = new_render_texture(w, h, GX_TF_RGBA8, "GXCore Display Copy");
+  if (!s_display)
+    return;
+  float clearDepthValue = static_cast<float>(cmd.clear_z) / 16777215.f;
+  if (gx::UseReversedZ)
+    clearDepthValue = 1.f - clearDepthValue;
+  gfx::resolve_pass(s_display, srcRect, cmd.clear && cmd.color_update, cmd.clear && cmd.alpha_update,
+                    cmd.clear && cmd.depth_update,
+                    Vec4<float>{static_cast<float>(cmd.clear_r) / 255.f, static_cast<float>(cmd.clear_g) / 255.f,
+                                static_cast<float>(cmd.clear_b) / 255.f, static_cast<float>(cmd.clear_a) / 255.f},
+                    clearDepthValue, GX_TF_RGBA8);
+  const webgpu::TextureWithSampler source{
+      .texture = s_display->texture,
+      .view = s_display->sampleTextureView,
+      .size = s_display->size,
+      .format = s_display->format,
+      .sampler = webgpu::present_source().sampler,
+  };
+  webgpu::set_present_source_override(source);
+}
+
 void copy_efb_to_texture(const gxc::EfbCopyCommand& cmd) {
   // Mirror the copy-clear colour / Z into g_gxState (begin_frame clears with it).
   // Notas: docs/notas_codigo.md#gxcore_draw-copy-clear
@@ -951,8 +988,9 @@ void copy_efb_to_texture(const gxc::EfbCopyCommand& cmd) {
     }
   }
   if (cmd.format == 0xFu) {
-    // Display copy (GXCopyDisp): no texture destination; its requested clear
+    // Display copy (GXCopyDisp): the presented picture (copy_display); its requested clear also
     // becomes the next frame's EFB clear via the state mirrored above.
+    copy_display(cmd);
     return;
   }
   // No frame being recorded (begin_frame failed, or the game is quitting): nothing to copy into.

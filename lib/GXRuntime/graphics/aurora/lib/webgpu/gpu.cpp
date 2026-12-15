@@ -330,8 +330,23 @@ TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool m
   };
 }
 
+static bool g_presentSourceOverrideActive = false;
+static TextureWithSampler g_presentSourceOverride;
+
 const TextureWithSampler& present_source() noexcept {
+  if (g_presentSourceOverrideActive)
+    return g_presentSourceOverride;
   return g_graphicsConfig.msaaSamples > 1 ? g_frameBufferResolved : g_frameBuffer;
+}
+
+void set_present_source_override(const TextureWithSampler& source) noexcept {
+  g_presentSourceOverride = source;
+  g_presentSourceOverrideActive = true;
+}
+
+void clear_present_source_override() noexcept {
+  g_presentSourceOverrideActive = false;
+  g_presentSourceOverride = {};
 }
 
 void set_resampler(AuroraSampler sampler) noexcept {
@@ -1193,6 +1208,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   }
   Log.info("Surface configured {}x{}, present mode {}", nativeWidth, nativeHeight,
            magic_enum::enum_name(surfaceConfiguration.presentMode));
+  clear_present_source_override();
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
   g_depthBuffer = create_depth_texture(width, height);

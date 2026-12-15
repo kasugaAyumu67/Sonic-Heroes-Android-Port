@@ -339,9 +339,10 @@ bool DvdInit(const std::filesystem::path& game_dir) {
             first_missing = f.path.string();
     }
     if (missing) {
-        Log("disc: %zu of %zu files missing from the export, first: %s", missing, g_files.size(),
-            first_missing.c_str());
-        return false;
+        // Don't stop the game: a file that isn't on disk reads as zeros (see DvdRead), so the game still
+        // starts. The log says which files they are.
+        Log("disc: %zu of %zu files missing from the export, first: %s (they read as zeros)", missing,
+            g_files.size(), first_missing.c_str());
     }
     std::sort(g_files.begin(), g_files.end(),
               [](const DiscFile& a, const DiscFile& b) { return a.offset < b.offset; });
@@ -379,6 +380,14 @@ bool DvdRead(uint64_t offset, void* out, uint32_t length) {
         }
         const uint32_t n = (uint32_t)std::min<uint64_t>(length, file->offset + file->size - offset);
         FILE* fp = Handle(file);
+        if (!fp) {
+            // Missing from the export: zeros instead of a read that never completes.
+            std::memset(dst, 0, n);
+            dst += n;
+            offset += n;
+            length -= n;
+            continue;
+        }
         const double t0 = PerfSeconds();
 #ifndef _WIN32
 #define _fseeki64 fseeko

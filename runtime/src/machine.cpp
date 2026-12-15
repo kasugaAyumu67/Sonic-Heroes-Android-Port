@@ -1,9 +1,11 @@
 // CPU-side machine state: timebase, decrementer, SPRs, MSR, exception delivery, indirect calls.
+#include <atomic>
+#include <cstdint>
 #include <thread>
 #include "runtime.h"
 
 #include "ppc_symbols.h"
-namespace gxruntime::gxcore { extern std::uint64_t g_total_draws, g_total_vertices; extern bool g_hud_widescreen; extern float g_hud_area; extern bool g_stage_active; extern bool g_hud_force_4x3; }
+namespace gxruntime::gxcore { extern std::uint64_t g_total_draws, g_total_vertices; extern std::atomic<std::uint32_t> g_draw_stat[7]; extern bool g_hud_widescreen; extern float g_hud_area; extern bool g_stage_active; extern bool g_hud_force_4x3; }
 
 #include "platform.h"
 
@@ -383,12 +385,16 @@ void ppc_interrupt_check(PPCContext& ctx, uint8_t*, uint32_t resume_pc) {
             const uint32_t np = g_present_count - last_presents ? g_present_count - last_presents : 1;
             static uint32_t last_retrace = 0;
             const uint32_t retrace = Read32(ctx.r[13] - 0x60E4u);  // VI retraceCount (VIWaitForRetrace)
+            // Draw outcomes since the last line (gxruntime::gxcore::g_draw_stat, see gxcore.hpp).
+            uint32_t ds[7];
+            for (unsigned i = 0; i < 7; ++i)
+                ds[i] = gxruntime::gxcore::g_draw_stat[i].exchange(0, std::memory_order_relaxed);
             Log("pc~%s lr=%s msr=%08X exc4=%u exc8=%u presents=%u retraces/s=%u draws=%u idle=%u%% frmode=%08X "
-                "perframe d=%llu v=%llu %s",
+                "perframe d=%llu v=%llu %s drw sub=%u bad=%u fclosed=%u nopipe=%u notex=%u nogeo=%u rend=%u",
                 pc.c_str(), SymbolName(ctx.lr), ctx.msr, g_exc_count[4], g_exc_count[8], g_present_count,
                 retrace - last_retrace, aurora_get_stats()->draws, (unsigned)(g_idle_tb * 100 / kTimebaseHz), fr_mode,
                 (unsigned long long)((td - last_draws) / np), (unsigned long long)((tv - last_verts) / np),
-                DebugIrqState().c_str());
+                DebugIrqState().c_str(), ds[0], ds[1], ds[2], ds[3], ds[4], ds[5], ds[6]);
             last_draws = td;
             last_verts = tv;
             last_presents = g_present_count;

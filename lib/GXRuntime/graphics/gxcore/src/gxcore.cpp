@@ -3,6 +3,7 @@
 #include "gxruntime/gxcore/shader.hpp"
 #include "gxruntime/gxcore/texture_decode.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdio>
@@ -170,6 +171,7 @@ std::uint32_t g_still_draw_count = 0;
 std::uint32_t g_logo_draw_count = 0;
 std::uint64_t g_total_draws = 0;
 std::uint64_t g_total_vertices = 0;
+std::atomic<std::uint32_t> g_draw_stat[kDrawStatCount]{};
 bool g_prof_on = std::getenv("SH_DECODE_PROF") != nullptr;
 static std::uint64_t g_prof_ns[9];
 void prof_add(unsigned slot, std::uint64_t ns) { g_prof_ns[slot < 9u ? slot : 8u] += ns; }

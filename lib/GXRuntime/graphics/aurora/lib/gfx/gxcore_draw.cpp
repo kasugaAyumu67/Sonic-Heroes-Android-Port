@@ -34,6 +34,9 @@ namespace aurora::gfx::gxcore {
 
 namespace gxc = gxruntime::gxcore;
 
+// Draw outcome counter (gxruntime::gxcore::g_draw_stat), reported by the SH_TRACE_PC line.
+inline void draw_stat(unsigned i) { gxc::g_draw_stat[i].fetch_add(1, std::memory_order_relaxed); }
+
 using webgpu::g_device;
 using webgpu::g_graphicsConfig;
 
@@ -868,17 +871,21 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   if (data.uberPipeline != 0 && (data.forceUber || !try_bind_pipeline(data.pipeline, pass))) {
     if (!try_bind_pipeline(data.uberPipeline, pass)) {
       count_skipped_draw();
+      draw_stat(3);
       return;
     }
     const uint32_t uberGen = bind_group_generation();
     wgpu::BindGroup tex = find_bind_group(data.uberTextureBindGroup);
-    if (!tex)
+    if (!tex) {
+      draw_stat(4);
       return;
+    }
     g_uberDraws.fetch_add(1, std::memory_order_relaxed);
     set_vs_group(pass, data);
     set_uniform_group(pass, 2, data.uberUniformRange.offset);
     set_texture_group(pass, 3, data.uberTextureBindGroup, tex, uberGen);
     draw_geometry(data, pass);
+    draw_stat(6);
     return;
   }
   // group 2 = texture; with TEV, group 2 = PS uniform (same dynamic-uniform bind group, its own
@@ -889,10 +896,13 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   if (data.textureBindGroup != 0 && !texture_group_bound(texSlot, data.textureBindGroup)) {
     texGen = bind_group_generation();
     tex = find_bind_group(data.textureBindGroup);
-    if (!tex)
+    if (!tex) {
+      draw_stat(4);
       return;
+    }
   }
   if (!bind_pipeline(data.pipeline, pass)) {
+    draw_stat(3);
     return;
   }
   set_vs_group(pass, data);
@@ -901,6 +911,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   if (tex)
     set_texture_group(pass, texSlot, data.textureBindGroup, tex, texGen);
   draw_geometry(data, pass);
+  draw_stat(6);
 }
 
 void reset_texture_cache() {
@@ -1377,7 +1388,13 @@ bool submit_draw_plan(const gxc::DrawPlan& plan) {
 }
 
 static bool submit_draw_plan_impl(const gxc::DrawPlan& plan) {
-  if (!plan.ok || plan.vertex_count == 0 || plan.indices.empty() || !gfx::frame_open()) {
+  draw_stat(0);
+  if (!plan.ok || plan.vertex_count == 0 || plan.indices.empty()) {
+    draw_stat(1);
+    return false;
+  }
+  if (!gfx::frame_open()) {
+    draw_stat(2);
     return false;
   }
   static const bool s_drawTop = std::getenv("SH_DRAW_TOP") != nullptr;
@@ -2090,8 +2107,10 @@ static bool submit_draw_plan_impl(const gxc::DrawPlan& plan) {
         }
         ++heldCount;
       }
-      if (!complete)
+      if (!complete) {
+        draw_stat(4);
         return false;
+      }
       const WGPUBindGroupDescriptor descriptor{
           .label = {"GXCore Texture Bind Group", WGPU_STRLEN},
           .layout = texture_bind_group_layout(plan.texmap_mask).Get(),
@@ -2104,8 +2123,10 @@ static bool submit_draw_plan_impl(const gxc::DrawPlan& plan) {
 
   Range vertRange{}, idxRange{};
   bool geomCached = false;
-  if (!geom_place(plan, vertRange, idxRange, geomCached))
+  if (!geom_place(plan, vertRange, idxRange, geomCached)) {
+    draw_stat(5);
     return false;
+  }
   // Consecutive draws of one model mostly share their constants: reuse the last
   // uploaded range when the bytes match (per frame; ranges are frame-local).
   // Consecutive draws of one model mostly share their constants: reuse the last

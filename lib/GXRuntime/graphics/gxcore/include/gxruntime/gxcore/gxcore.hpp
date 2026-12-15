@@ -11,6 +11,7 @@
 
 #include "gxruntime/aurora_recomp/render_sink.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -29,6 +30,11 @@ extern std::uint32_t g_logo_draw_count;   // full-screen 640x480 stills (boot lo
 // Running totals of consumed draws / vertices (render thread writes; readers sample).
 extern std::uint64_t g_total_draws;
 extern std::uint64_t g_total_vertices;
+// Draw outcomes since the last read (the SH_TRACE_PC line takes and resets them), for finding why
+// a frame stays blank: 0 submitted, 1 bad plan, 2 frame not open, 3 pipeline not ready, 4 texture
+// not bound, 5 geometry not placed, 6 rendered.
+inline constexpr unsigned kDrawStatCount = 7;
+extern std::atomic<std::uint32_t> g_draw_stat[kDrawStatCount];
 // SH_DECODE_PROF=1: render-thread time per slot (0 consumed draw, 1 plan build, 2 submit, 3 frame),
 // averaged per frame into decodeprof.txt every 120 frames.
 extern bool g_prof_on;

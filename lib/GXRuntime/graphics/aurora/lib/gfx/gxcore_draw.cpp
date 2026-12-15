@@ -948,6 +948,14 @@ static void copy_display(const gxc::EfbCopyCommand& cmd) {
   }
   const uint32_t w = static_cast<uint32_t>(std::max(srcRect.width, 1));
   const uint32_t h = static_cast<uint32_t>(std::max(srcRect.height, 1));
+  // First copies only: what the picture shown on screen is made of (white screen = clear colour here?).
+  static int s_dispLogs = 0;
+  if (s_dispLogs < 8) {
+    ++s_dispLogs;
+    Log.warn("DIAG display copy: src {},{} {}x{} clear={} color={} rgba={},{},{},{} -> {}x{}", cmd.src_x, cmd.src_y,
+             srcRect.width, srcRect.height, cmd.clear ? 1 : 0, cmd.color_update ? 1 : 0, cmd.clear_r, cmd.clear_g,
+             cmd.clear_b, cmd.clear_a, w, h);
+  }
   static TextureHandle s_display;
   if (!s_display || s_display->size.width != w || s_display->size.height != h)
     s_display = new_render_texture(w, h, GX_TF_RGBA8, "GXCore Display Copy");

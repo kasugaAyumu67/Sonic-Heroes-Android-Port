@@ -668,6 +668,22 @@ void end_frame() noexcept {
     }
 
     const bool canPresent = currentTexture && currentView;
+    // DIAG (log only): once per second, what the swapchain returned and whether anything was presented.
+    {
+      static auto s_diagT = std::chrono::steady_clock::now();
+      static uint32_t s_diagFrames = 0, s_diagPresented = 0;
+      ++s_diagFrames;
+      if (canPresent)
+        ++s_diagPresented;
+      const auto now = std::chrono::steady_clock::now();
+      if (now - s_diagT >= std::chrono::seconds(1)) {
+        Log.info("DIAG present: frames={} presented={} surfaceStatus={} presentable={} surface={} sideBars={}",
+                 s_diagFrames, s_diagPresented, static_cast<int>(surfaceStatus), window::is_presentable() ? 1 : 0,
+                 g_surface ? 1 : 0, g_sideBars);
+        s_diagT = now;
+        s_diagFrames = s_diagPresented = 0;
+      }
+    }
     if (canPresent) {
       wgpu::BindGroup presentBindGroup;
       if (rmlBindGroup && !rmlOverlay) {

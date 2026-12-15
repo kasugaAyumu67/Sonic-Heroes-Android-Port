@@ -139,11 +139,17 @@ void log_callback(AuroraLogLevel level, const char* module, const char* message,
     std::fprintf(level >= LOG_ERROR ? stderr : stdout, "[aurora:%s:%s] %s\n",
                  level_name, module ? module : "core", message ? message : "");
     // Controllers (added / removed, DirectInput, Steam Input) also go to the game's own log.
-    if (gx_aurora_log_sink != nullptr && level >= LOG_INFO && module != nullptr &&
-        std::strcmp(module, "aurora::input") == 0) {
-        char line[768];
-        std::snprintf(line, sizeof line, "input: %s", message ? message : "");
-        gx_aurora_log_sink(line);
+    // Renderer warnings and errors too (SonicHeroes.log is the only log the player can read, no adb).
+    if (gx_aurora_log_sink != nullptr && module != nullptr) {
+        const bool input = std::strcmp(module, "aurora::input") == 0;
+        if ((input && level >= LOG_INFO) || level >= LOG_WARNING) {
+            char line[768];
+            if (input)
+                std::snprintf(line, sizeof line, "input: %s", message ? message : "");
+            else
+                std::snprintf(line, sizeof line, "[aurora:%s:%s] %s", level_name, module, message ? message : "");
+            gx_aurora_log_sink(line);
+        }
     }
     static const bool all_to_file = std::getenv("SH_GFX_INFO") != nullptr;
     if (level >= LOG_ERROR || all_to_file) {

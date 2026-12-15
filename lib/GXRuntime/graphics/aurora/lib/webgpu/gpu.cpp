@@ -1206,7 +1206,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
   }
-  Log.info("Surface configured {}x{}, present mode {}", nativeWidth, nativeHeight,
+  Log.warn("Surface configured {}x{}, present mode {}", nativeWidth, nativeHeight,
            magic_enum::enum_name(surfaceConfiguration.presentMode));
   clear_present_source_override();
   g_frameBuffer = create_render_texture(width, height, true);

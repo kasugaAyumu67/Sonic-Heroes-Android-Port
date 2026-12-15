@@ -934,12 +934,18 @@ const TextureCacheStats& texture_cache_stats() { return g_textureCacheStats; }
 static void copy_display(const gxc::EfbCopyCommand& cmd) {
   if (!gfx::frame_open())
     return;
-  const gfx::ClipRect srcRect = gx::map_logical_scissor(gfx::ClipRect{
+  gfx::ClipRect srcRect = gx::map_logical_scissor(gfx::ClipRect{
       .x = static_cast<int32_t>(cmd.src_x),
       .y = static_cast<int32_t>(cmd.src_y),
       .width = static_cast<int32_t>(cmd.width),
       .height = static_cast<int32_t>(cmd.height),
   });
+  // Android: a region that maps to 1 pixel (or less) makes a 1x1 display texture, and the present blit
+  // shows it as one flat colour over the whole screen (the copy-clear colour). Copy the whole target then.
+  if (srcRect.width < 2 || srcRect.height < 2) {
+    const auto [tw, th] = gfx::get_render_target_size();
+    srcRect = gfx::ClipRect{.x = 0, .y = 0, .width = static_cast<int32_t>(tw), .height = static_cast<int32_t>(th)};
+  }
   const uint32_t w = static_cast<uint32_t>(std::max(srcRect.width, 1));
   const uint32_t h = static_cast<uint32_t>(std::max(srcRect.height, 1));
   static TextureHandle s_display;

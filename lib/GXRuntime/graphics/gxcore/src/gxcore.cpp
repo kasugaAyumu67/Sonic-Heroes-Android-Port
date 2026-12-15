@@ -3662,17 +3662,9 @@ bool GxCoreSink::submit_packet(const ar::RenderPacket& packet) {
         .width = r.width,
         .height = r.height,
         .clear = r.copy_clear != 0u,
-#ifdef __ANDROID__
-        // EXPERIMENTO (Android): el color de limpieza del EFB sale blanco en el telefono. Negro aqui
-        // solo cambia lo que el juego no dibuja encima. Si la pantalla blanca desaparece, la causa es esta.
-        .clear_r = 0u,
-        .clear_g = 0u,
-        .clear_b = 0u,
-#else
         .clear_r = (c0 >> 0u) & 0xFFu,
         .clear_g = (c1 >> 8u) & 0xFFu,
         .clear_b = (c1 >> 0u) & 0xFFu,
-#endif
         // EFB without alpha: a clear writes alpha 1 (Dolphin ClearEFB), the value copies and DSTALPHA see.
         .clear_a = efb_alpha ? (c0 >> 8u) & 0xFFu : 0xFFu,
         .clear_z = cz & 0xFFFFFFu,

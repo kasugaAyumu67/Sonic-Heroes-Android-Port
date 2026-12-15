@@ -393,8 +393,16 @@ bool DvdRead(uint64_t offset, void* out, uint32_t length) {
 #define _fseeki64 fseeko
 #endif
         if (!fp || _fseeki64(fp, (int64_t)(offset - file->offset), SEEK_SET) != 0 ||
-            std::fread(dst, 1, n, fp) != n)
-            return false;
+            std::fread(dst, 1, n, fp) != n) {
+            // A read that fails used to return an error, and the game then waits forever on the drive
+            // (blank screen, no draws). Zeros keep it moving; the log says which read failed.
+            static int s_failed_reads = 0;
+            if (s_failed_reads++ < 20)
+                Log("dvd: read failed, %s at +%llX (%u bytes), filled with zeros",
+                    file->path.filename().string().c_str(),
+                    (unsigned long long)(offset - file->offset), n);
+            std::memset(dst, 0, n);
+        }
         const double read_ms = (PerfSeconds() - t0) * 1000.0;
         static const int s_log_reads = [] {
             const char* v = std::getenv("SH_DVD_LOG");

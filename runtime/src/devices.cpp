@@ -744,6 +744,11 @@ uint32_t ExiRead(uint32_t off) {
 // ---------------------------------------------------------------- DI (disc drive over game/)
 DolDiCommandResult DiExecute(void*, DolDiCommand* cmd) {
     const uint32_t op = cmd->command[0] >> 24;
+    // Diagnostic: every disc command the game issues, first 300 (see SonicHeroes.log, "di cmd").
+    static int s_di_logged = 0;
+    if (s_di_logged++ < 300)
+        Log("di cmd %08X %08X %08X dma=%d addr=%08X len=%X", cmd->command[0], cmd->command[1], cmd->command[2],
+            cmd->dma ? 1 : 0, cmd->dma_address, cmd->dma_length);
     switch (op) {
     case 0xA8: {
         uint64_t offset;

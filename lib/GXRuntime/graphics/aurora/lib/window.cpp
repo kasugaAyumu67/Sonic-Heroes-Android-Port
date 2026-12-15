@@ -48,11 +48,11 @@ bool g_frameBufferAspectFit = false;
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::atomic_bool g_backgrounded = false;
-#if defined(SDL_PLATFORM_ANDROID)
-std::atomic_bool g_surfaceReady = false;
-#else
+// Starts ready on every platform. On Android it used to start false and only the Java side could set it
+// (auroraNativeSetSurfaceReady), and nothing in this project calls that: begin_frame() then refused every
+// frame, so the game ran with draws=0 and a black screen. Pause and background are still checked through
+// g_backgrounded and is_paused().
 std::atomic_bool g_surfaceReady = true;
-#endif
 bool g_lastPaused = false;
 bool g_gotFocus = false;
 
